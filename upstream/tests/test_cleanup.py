@@ -9,6 +9,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,7 +18,7 @@ import winreg
 from pathlib import Path
 from unittest import mock
 
-from upstream import cleanup, guard, leftovers
+from upstream import cleanup, guard, installer, leftovers, uninstaller
 from upstream.inventory import InstalledApp
 from upstream.leftovers import Leftover
 
@@ -267,17 +268,18 @@ class Links(TempTree):
         self.assertEqual(reasons(result), [leftovers.R_LINK, leftovers.R_LINK])
         self.assertEqual((target / "precious.txt").read_text("utf-8"), "keep me")
 
-    def test_a_link_inside_a_folder_is_moved_not_followed(self):
+    def test_a_link_inside_a_folder_is_refused_on_same_volume(self):
         target = self.tmp / "target"
         write(target / "precious.txt", "keep me")
         app = self.world / "App"
         write(app / "a.txt")
         self.junction(app / "link", target)
-        result, _ = run([item("folder", app)])
-        self.assertEqual((result.removed, result.failed), (1, []))
+        with mock.patch.object(cleanup, "_rename", side_effect=AssertionError("must not rename folder with junction")):
+            result, _ = run([item("folder", app)])
+        self.assertEqual(reasons(result), [cleanup.T_LINK_INSIDE])
+        self.assertTrue((app / "a.txt").exists())
         self.assertEqual((target / "precious.txt").read_text("utf-8"), "keep me")
-        cleanup.restore(result.backup_id)
-        self.assertTrue((app / "a.txt").exists() and (target / "precious.txt").exists())
+        self.assertIsNone(result.backup_id)
 
     def test_copying_across_drives_refuses_a_folder_with_a_link(self):
         target = self.tmp / "target"
@@ -291,6 +293,58 @@ class Links(TempTree):
         self.assertTrue((app / "a.txt").exists())
         self.assertTrue((target / "precious.txt").exists())
         self.assertIsNone(result.backup_id)
+
+    def test_copy_tree_refuses_junction_and_does_not_follow_symlinks(self):
+        target = self.tmp / "target"
+        write(target / "precious.txt", "keep me")
+        src = self.world / "Src"
+        write(src / "a.txt", "ok")
+        self.junction(src / "link", target)
+        with self.assertRaises(cleanup._Refuse) as ctx:
+            cleanup._copy_tree(str(src), str(self.tmp / "dst"))
+        self.assertEqual(ctx.exception.template, cleanup.T_LINK_INSIDE)
+
+        plain = self.world / "Plain"
+        write(plain / "f.txt", "data")
+        real_copy2 = shutil.copy2
+        calls = []
+
+        def spy_copy2(s, d, **kw):
+            calls.append(kw)
+            return real_copy2(s, d, **kw)
+
+        with mock.patch.object(cleanup.shutil, "copy2", spy_copy2):
+            cleanup._copy_tree(str(plain), str(self.tmp / "dst_plain"))
+        self.assertEqual(calls, [{"follow_symlinks": False}])
+
+    def test_restore_does_not_merge_into_or_through_a_junction(self):
+        # Case 1: original location was replaced by a junction -> refused as R_EXISTS, target untouched
+        app1 = self.world / "App1"
+        write(app1 / "a.txt", "alpha")
+        result1, _ = run([item("folder", app1)])
+        self.assertEqual(result1.removed, 1)
+
+        target = self.tmp / "target"
+        write(target / "keep.txt", "safe")
+        self.junction(app1, target)
+        undone1 = cleanup.restore(result1.backup_id)
+        self.assertEqual((undone1.restored, [t for _, t, _ in undone1.failed]), (0, [cleanup.R_EXISTS]))
+        self.assertFalse((target / "a.txt").exists())
+        self.assertEqual((target / "keep.txt").read_text("utf-8"), "safe")
+
+        # Case 2: backup folder itself was tampered with to hold a junction -> _merge refuses with T_LINK_INSIDE
+        app2 = self.world / "App2"
+        write(app2 / "b.txt", "beta")
+        result2, _ = run([item("folder", app2)])
+        self.assertEqual(result2.removed, 1)
+        write(app2 / "existing.txt", "stay")
+        entry = self.manifest(result2.backup_id)["items"][0]
+        backed = self.tmp / "quarantine" / result2.backup_id / entry["backup"]
+        self.junction(backed / "evil_link", target)
+        undone2 = cleanup.restore(result2.backup_id)
+        self.assertEqual(undone2.restored, 0)
+        self.assertEqual([t for _, t, _ in undone2.failed], [cleanup.T_LINK_INSIDE])
+        self.assertEqual((target / "keep.txt").read_text("utf-8"), "safe")
 
 
 class AcrossDrives(TempTree):
@@ -991,6 +1045,403 @@ class Helpers(unittest.TestCase):
     def test_every_template_has_a_persian_entry(self):
         from upstream.i18n import FA
         self.assertEqual([t for t in cleanup.REASONS if t not in FA], [])
+
+
+class RegressionsCleanup(TempTree):
+    def test_remove_tree_supports_python_311_onerror(self):
+        tree = self.world / "ro_tree"
+        ro = write(tree / "file.txt", "readonly")
+        os.chmod(ro, 0o444)
+        called = {}
+
+        def fake_rmtree(path, **kwargs):
+            called.update(kwargs)
+            self.assertIn("onerror", kwargs)
+            self.assertNotIn("onexc", kwargs)
+            err = PermissionError(errno.EACCES, "denied")
+            kwargs["onerror"](os.unlink, str(ro), (PermissionError, err, None))
+            os.rmdir(tree)
+
+        with mock.patch.object(cleanup.sys, "version_info", (3, 11, 9)), \
+                mock.patch.object(cleanup.shutil, "rmtree", fake_rmtree):
+            cleanup._remove_tree(str(tree))
+        self.assertFalse(tree.exists())
+
+    def test_stale_uninstall_entry_being_removed_does_not_self_block(self):
+        app_dir = self.world / "BrokenApp"
+        write(app_dir / "app.exe", "bin")
+        sub = f"UpstreamTest_{secrets.token_hex(4)}"
+        uninstall_sub = f"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{sub}"
+        location = f"HKCU\\{uninstall_sub}"
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, uninstall_sub, 0,
+                                winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "Broken App")
+        self.addCleanup(Registry.delete_tree, uninstall_sub)
+        stale_app = InstalledApp(f"HKCU\\{sub}", "Broken App", "1.0", "Vendor", "user", "x64",
+                                 install_location=str(app_dir))
+        result, _ = run([item("folder", app_dir), item("regkey", location)], apps=[stale_app])
+        self.assertEqual((result.removed, result.failed), (2, []))
+        self.assertFalse(app_dir.exists())
+
+    def test_stale_msi_entry_unknown_to_installer_does_not_self_block(self):
+        app_dir = self.world / "GoneMsi"
+        write(app_dir / "file.txt", "x")
+        code = "{11111111-2222-3333-4444-555555555555}"
+        stale_msi = InstalledApp(f"HKLM64\\{code}", "Gone MSI", "1.0", "Vendor", "machine", "x64",
+                                 install_location=str(app_dir), is_msi=True, product_code=code)
+        with mock.patch("upstream.inventory.still_listed", return_value=False):
+            result, _ = run([item("folder", app_dir)], apps=[stale_msi])
+        self.assertEqual((result.removed, result.failed), (1, []))
+        self.assertFalse(app_dir.exists())
+
+    def test_other_roots_protects_apps_without_install_location(self):
+        other_u = self.world / "NoLocUninstall"
+        other_i = self.world / "NoLocIcon"
+        write(other_u / "unins000.exe", "u")
+        write(other_i / "app.exe", "i")
+        apps = [
+            InstalledApp("HKCU\\A", "App A", "1.0", "V", "user", "x64",
+                         uninstall_string=f'"{other_u}\\unins000.exe" /S'),
+            InstalledApp("HKCU\\B", "App B", "1.0", "V", "user", "x64",
+                         icon_path=f"{other_i}\\app.exe,0"),
+        ]
+        result, _ = run([item("folder", other_u), item("folder", other_i)], apps=apps)
+        self.assertEqual(result.removed, 0)
+        self.assertEqual(reasons(result), [leftovers.R_INSIDE_OTHER, leftovers.R_INSIDE_OTHER])
+        self.assertTrue(other_u.exists() and other_i.exists())
+
+    def test_reg_file_inside_allows_multiline_reg_sz_with_brackets(self):
+        key = "HKCU\\Software\\UpstreamTest_ml"
+        home = "HKEY_CURRENT_USER\\Software\\UpstreamTest_ml"
+        file = self.tmp / "multiline.reg"
+        content = "\r\n".join([
+            "Windows Registry Editor Version 5.00",
+            "",
+            f"[{home}]",
+            '"Notes"="Line 1',
+            "[Section]",
+            'Line 3"',
+            '"Plain"="ok"',
+        ])
+        file.write_text(content, "utf-16")
+        self.assertTrue(cleanup._reg_file_inside(file, key))
+
+        # A smuggled [HKEY_...] line even inside a multi-line REG_SZ must STILL be rejected (reg.exe is line-oriented).
+        smuggled = self.tmp / "smuggled.reg"
+        smuggled.write_text("\r\n".join([
+            "Windows Registry Editor Version 5.00",
+            "",
+            f"[{home}]",
+            '"Notes"="Line 1',
+            "[HKEY_CURRENT_USER\\Software\\UpstreamTestElsewhere]",
+            'Line 3"',
+        ]), "utf-16")
+        self.assertFalse(cleanup._reg_file_inside(smuggled, key))
+
+        # A quote after a non-REG_SZ value must NOT mask a following section header.
+        evil = self.tmp / "evil.reg"
+        evil.write_text("\r\n".join([
+            "Windows Registry Editor Version 5.00",
+            "",
+            f"[{home}]",
+            '"Count"=dword:00000001 "',
+            "[HKEY_CURRENT_USER\\Software\\UpstreamTestElsewhere]",
+            '"x"="y"',
+        ]), "utf-16")
+        self.assertFalse(cleanup._reg_file_inside(evil, key))
+
+    def test_multiline_reg_sz_real_export_and_restore(self):
+        sub = f"Software\\UpstreamTest_{secrets.token_hex(4)}"
+        self.addCleanup(Registry.delete_tree, sub)
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, sub, 0,
+                                winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as key:
+            winreg.SetValueEx(key, "Multi", 0, winreg.REG_SZ, "first\n[Section]\nlast")
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, sub + "\\Child", 0,
+                                winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as key:
+            winreg.SetValueEx(key, "Keep", 0, winreg.REG_SZ, "preserved")
+        result, _ = run([item("regkey", "HKCU\\" + sub)])
+        self.assertEqual((result.removed, result.failed), (1, []))
+        undone = cleanup.restore(result.backup_id)
+        self.assertEqual((undone.restored, undone.failed), (1, []))
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub + "\\Child", 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            self.assertEqual(winreg.QueryValueEx(key, "Keep")[0], "preserved")
+
+    def test_restore_persists_manifest_after_each_item(self):
+        f1 = write(self.world / "one.txt", "1")
+        f2 = write(self.world / "two.txt", "2")
+        result, _ = run([item("file", f1), item("file", f2)])
+        self.assertEqual(result.removed, 2)
+        real_restore_path = cleanup._restore_path
+        calls = []
+
+        def crash_second(entry, folder):
+            calls.append(entry["location"])
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return real_restore_path(entry, folder)
+
+        with mock.patch.object(cleanup, "_restore_path", crash_second):
+            with self.assertRaises(KeyboardInterrupt):
+                cleanup.restore(result.backup_id)
+        statuses = {e["location"]: e["status"] for e in self.manifest(result.backup_id)["items"]}
+        self.assertEqual(statuses[calls[0]], "restored")
+        self.assertEqual(statuses[calls[1]], "removed")
+
+    def test_permission_error_from_check_path_and_read_value_maps_cleanly(self):
+        f = write(self.world / "secret.txt", "x")
+        denied = PermissionError(errno.EACCES, "denied", None, 5)
+        with mock.patch.object(cleanup, "_check_path", side_effect=denied):
+            res_file, _ = run([item("file", f)])
+        self.assertEqual(reasons(res_file), [cleanup.T_DENIED])
+
+        val_loc = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run|UpstreamTestDenied"
+        with mock.patch.object(cleanup, "_read_value", side_effect=denied):
+            res_val, _ = run([item("regvalue", val_loc)])
+        self.assertEqual(reasons(res_val), [cleanup.T_DENIED])
+
+    def test_partial_folder_updates_backup_bytes(self):
+        app = self.world / "PartialApp"
+        write(app / "a.txt", "1234567890")
+        with mock.patch.object(cleanup, "_rename", side_effect=OSError(errno.EXDEV, "other drive")), \
+                mock.patch.object(cleanup, "_remove_tree", side_effect=OSError(errno.EACCES, "in use")), \
+                mock.patch.object(cleanup, "_tree_stats", side_effect=[(1, 10), (1, 10), (1, 10), (0, 0)]):
+            result, _ = run([item("folder", app)])
+        self.assertEqual(reasons(result), [cleanup.T_PARTIAL])
+        entry = self.manifest(result.backup_id)["items"][0]
+        self.assertEqual(entry["status"], "partial")
+        self.assertGreater(entry["bytes"], 0)
+        self.assertGreater(cleanup.backups()[0].size_bytes, 0)
+
+
+class RegressionsGuard(unittest.TestCase):
+    def test_virtualstore_subfolders_and_vendors_are_protected(self):
+        local = guard.locations().get("local", "")
+        self.assertTrue(local)
+        for sub in ("Program Files", "Program Files (x86)", "ProgramData"):
+            container = os.path.join(local, "VirtualStore", sub)
+            self.assertEqual(guard.protected_path(container), guard.R_CONTAINER)
+            self.assertEqual(guard.protected_path(os.path.join(container, "Microsoft")), guard.R_VENDOR)
+            self.assertEqual(guard.protected_path(os.path.join(container, "Windows Defender")), guard.R_VENDOR)
+            self.assertIsNone(guard.protected_path(os.path.join(container, "SomeUserApp")))
+
+    def test_extended_length_unc_and_volume_paths(self):
+        self.assertEqual(guard.protected_path(r"\\?\unc\server\share\folder"), guard.R_NETWORK)
+        self.assertEqual(guard.protected_path(r"\\?\UNC\server\share\folder"), guard.R_NETWORK)
+        self.assertEqual(guard.protected_path(r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\Windows"), guard.R_NETWORK)
+        self.assertEqual(guard.protected_path(r"\\?\malformed"), guard.R_NETWORK)
+        self.assertEqual(guard.protected_path(r"\\?\C:"), guard.R_NETWORK)
+        windows = os.environ.get("SystemRoot", r"C:\Windows")
+        self.assertEqual(guard.protected_path(r"\\?\\"[:-1] + windows), guard.R_WINDOWS)
+
+
+class RegressionsUninstaller(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="upstream_uninst_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_bare_name_uninstallers_never_falsely_trigger_self_block(self):
+        run_dir = self.tmp / "Upstream"
+        run_dir.mkdir()
+        fake_exe = run_dir / "Upstream.exe"
+        fake_exe.write_bytes(b"MZ")
+        orig_cwd = os.getcwd()
+        os.chdir(run_dir)
+        self.addCleanup(os.chdir, orig_cwd)
+        code = "{11111111-2222-3333-4444-555555555555}"
+        with mock.patch.object(uninstaller.sys, "executable", str(fake_exe)), \
+                mock.patch.object(uninstaller.sys, "frozen", True, create=True), \
+                mock.patch.object(uninstaller.shutil, "which", return_value=r"C:\Windows\System32\winget.exe"):
+            for cmd in (f"MsiExec.exe /X{code}", "rundll32.exe setupapi.dll,Run", "winget uninstall --product-code x"):
+                app = InstalledApp("HKLM64\\OtherApp", "Other App", "1.0", "Vendor", "machine", "x64",
+                                   uninstall_string=cmd)
+                p = uninstaller.plan(app)
+                self.assertIsNone(p.blocked, f"{cmd!r} was falsely blocked: {p.blocked}")
+            # A real path inside run_dir is still blocked as self.
+            own = InstalledApp("HKCU\\Alias", "Alias", "1.0", "V", "user", "x64",
+                               uninstall_string=f'"{run_dir}\\unins000.exe"')
+            self.assertEqual(uninstaller.plan(own).blocked, "Upstream can't remove itself.")
+
+    def test_split_command_bare_names_do_not_swallow_arguments(self):
+        self.assertEqual(uninstaller._split_command(r"cmd /c C:\App\uninstall.bat"),
+                         ("cmd", r"/c C:\App\uninstall.bat"))
+        self.assertEqual(uninstaller._split_command("msiexec /X{11111111-2222-3333-4444-555555555555} SITE=example.com"),
+                         ("msiexec", "/X{11111111-2222-3333-4444-555555555555} SITE=example.com"))
+
+    def test_plan_msi_uses_system32_and_winget_accepts_source_agreements(self):
+        code = "{11111111-2222-3333-4444-555555555555}"
+        msi_app = InstalledApp(f"HKLM64\\{code}", "MSI App", "1.0", "V", "machine", "x64",
+                               is_msi=True, product_code=code)
+        p = uninstaller.plan(msi_app)
+        self.assertEqual(p.file, installer._system_tool("msiexec.exe"))
+        self.assertTrue(p.file.lower().endswith(r"\system32\msiexec.exe"))
+
+        wg_app = InstalledApp("HKCU\\Portable", "Portable", "1.0", "V", "user", "x64",
+                              uninstall_string="winget uninstall --product-code Foo")
+        with mock.patch.object(uninstaller.shutil, "which", return_value=r"C:\winget.exe"):
+            wp = uninstaller.plan(wg_app)
+        self.assertIn("--accept-source-agreements", wp.params)
+
+    def test_plan_nsis_inserts_slash_s_before_existing_dir_switch(self):
+        uninst = self.tmp / "uninstall.exe"
+        uninst.write_bytes(b"MZ" + b"NullsoftInst")
+        app = InstalledApp("HKCU\\NsisApp", "NsisApp", "1.0", "V", "user", "x64",
+                           uninstall_string=f'"{uninst}" _?=C:\\Program Files\\Nsis App')
+        p = uninstaller.plan(app)
+        self.assertEqual(p.method, "nullsoft")
+        self.assertEqual(p.params, r"/S _?=C:\Program Files\Nsis App")
+
+        app2 = InstalledApp("HKCU\\NsisApp2", "NsisApp2", "1.0", "V", "user", "x64",
+                            uninstall_string=f'"{uninst}" /NCRC _?=C:\\Program Files\\Nsis App')
+        p2 = uninstaller.plan(app2)
+        self.assertEqual(p2.params, r"/NCRC /S _?=C:\Program Files\Nsis App")
+
+    def test_can_force_remove(self):
+        present = self.tmp / "uninst.exe"
+        present.write_bytes(b"MZ")
+        missing = self.tmp / "gone.exe"
+
+        ok_missing = InstalledApp("HKCU\\Broken", "Broken", "1.0", "V", "user", "x64",
+                                  uninstall_string=f'"{missing}"')
+        self.assertTrue(uninstaller.can_force_remove(ok_missing)[0])
+
+        ok_absent = InstalledApp("HKCU\\NoUninst", "NoUninst", "1.0", "V", "user", "x64")
+        self.assertTrue(uninstaller.can_force_remove(ok_absent)[0])
+
+        for label, blocked_app in [
+            ("self", InstalledApp("HKCU\\Upstream", "Upstream", "1.0", "V", "user", "x64")),
+            ("system", InstalledApp("HKLM64\\Sys", "Sys", "1.0", "V", "machine", "x64", system_component=True)),
+            ("no_remove", InstalledApp("HKCU\\NR", "NR", "1.0", "V", "user", "x64", no_remove=True)),
+            ("store", InstalledApp("WINGET\\Vendor.App", "StoreApp", "1.0", "V", "user", "x64")),
+            ("portable_winget", InstalledApp("HKCU\\PW", "PW", "1.0", "V", "user", "x64",
+                                             uninstall_string="winget uninstall --product-code X")),
+            ("working", InstalledApp("HKCU\\Good", "Good", "1.0", "V", "user", "x64",
+                                     uninstall_string=f'"{present}"')),
+            ("working_quiet", InstalledApp("HKCU\\GoodQ", "GoodQ", "1.0", "V", "user", "x64",
+                                           uninstall_string=f'"{missing}"', quiet_uninstall_string=f'"{present}" /S')),
+            ("msi", InstalledApp("HKLM64\\{11111111-2222-3333-4444-555555555555}", "Msi", "1.0", "V", "machine",
+                                 "x64", is_msi=True, product_code="{11111111-2222-3333-4444-555555555555}")),
+        ]:
+            with self.subTest(label=label):
+                allowed, template, _ = uninstaller.can_force_remove(blocked_app)
+                self.assertFalse(allowed)
+                self.assertTrue(template)
+
+
+class RegressionsLeftovers(TempTree):
+    def test_into_does_not_match_space_separated_sibling_folders(self):
+        ovpn = leftovers._into(r"c:\program files\openvpn")
+        for bad in (
+            r'"c:\program files\openvpn connect\ovpn.exe" --start',
+            r"c:\program files\openvpn connect\ovpn.exe --start",
+            r"c:\program files\openvpn connect",
+            r"c:\program files\openvpn - copy\ovpn.exe",
+            r"c:\program files\openvpn2\ovpn.exe",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(ovpn.search(bad))
+        for good in (
+            r"c:\program files\openvpn",
+            r"c:\program files\openvpn\\",
+            r'"c:\program files\openvpn\bin\ovpn.exe" --start',
+            r"c:\program files\openvpn\bin\ovpn.exe --start",
+            r"c:\program files\openvpn;c:\other",
+            r"c:\program files\openvpn /s",
+            r"c:\program files\openvpn --silent",
+        ):
+            with self.subTest(good=good):
+                self.assertIsNotNone(ovpn.search(good))
+
+        git = leftovers._into(r"c:\program files\git")
+        self.assertIsNone(git.search(r'"c:\program files\git extensions\gitext.exe"'))
+        self.assertIsNone(git.search(r"c:\program files\git extensions\gitext.exe"))
+        self.assertIsNotNone(git.search(r'"c:\program files\git\bin\git.exe"'))
+
+    def test_names_classify_short_base_not_unlocked_by_parenthetical(self):
+        git_names = leftovers._Names("Git (User Edition)", "Git Project")
+        self.assertIsNone(git_names.classify("Git Extensions"))
+        app_names = leftovers._Names("App (64-bit Portable)", "Vendor")
+        self.assertIsNone(app_names.classify("My App Data"))
+        real_names = leftovers._Names("Obsidian (User)", "Dynalist")
+        self.assertEqual(real_names.classify("Obsidian Vault")[0], "fuzzy")
+
+    def test_twin_uninstaller_checks_quiet_uninstall_string(self):
+        existing = write(self.world / "quiet_uninst.exe", "MZ")
+        self.assertIs(leftovers._twin_uninstaller_gone("MyTwin", "", f'"{existing}" /S'), False)
+        self.assertIs(leftovers._twin_uninstaller_gone("MyTwin", f'"{self.world}\\missing.exe"', f'"{existing}" /S'), False)
+        self.assertIs(leftovers._twin_uninstaller_gone("MyTwin", "", f'"{self.world}\\missing.exe" /S'), True)
+
+    def test_accept_root_refuses_shared_parent_before_adding_root(self):
+        parent = self.world / "SharedVendor"
+        other_dir = parent / "OtherApp"
+        other_dir.mkdir(parents=True)
+        target = InstalledApp("HKCU\\Mine", "Mine", "1.0", "SharedVendor", "user", "x64", install_location=str(parent))
+        other = InstalledApp("HKCU\\Other", "Other", "1.0", "SharedVendor", "user", "x64", install_location=str(other_dir))
+        with mock.patch.object(leftovers, "_uninstall_entries", return_value=[]):
+            sc = leftovers._Scan(target, [other])
+        self.assertEqual(sc.roots, [])
+        key = ("folder", guard.normalize(str(parent)))
+        self.assertIn(key, sc.found)
+        self.assertEqual(sc.found[key].confidence, leftovers.PROTECTED)
+        self.assertEqual(sc.found[key].reason, leftovers.R_HOLDS_OTHER)
+
+    def test_app_paths_path_lookup_is_case_insensitive(self):
+        root = self.world / "MyTool"
+        root.mkdir()
+        app = InstalledApp("HKCU\\MyTool", "MyTool", "1.0", "Vendor", "user", "x64", install_location=str(root))
+        with mock.patch.object(leftovers, "_uninstall_entries", return_value=[]), \
+                mock.patch.object(leftovers, "_APP_PATHS", [("HKCU", "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths")]), \
+                mock.patch.object(leftovers, "_subkeys", return_value=["mytool.exe"]), \
+                mock.patch.object(leftovers, "_strings", return_value=[("path", str(root))]):
+            sc = leftovers._Scan(app, [])
+            sc.app_paths()
+        loc = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\mytool.exe"
+        self.assertIn(("regkey", loc.lower()), sc.found)
+        self.assertEqual(sc.found[("regkey", loc.lower())].confidence, leftovers.CERTAIN)
+
+    def test_read_targets_uses_system32_env_vars_and_skips_junctions(self):
+        # Verify command uses System32 powershell and passes folders via env vars (not spliced into command text).
+        odd_dir = str(self.world / "Bob's \u2019 Folder")
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env", {})
+            return mock.Mock(returncode=0, stdout=b"")
+
+        with mock.patch.object(leftovers.subprocess, "run", fake_run):
+            self.assertEqual(leftovers._read_targets([odd_dir], []), {})
+        self.assertTrue(captured["cmd"][0].lower().endswith(r"\windowspowershell\v1.0\powershell.exe"))
+        self.assertNotIn("Bob", captured["cmd"][-1])
+        self.assertEqual(captured["env"]["UPSTREAM_LNK_REC"], odd_dir)
+
+        # End-to-end check: real PowerShell reads a .lnk in a folder with a quote and skips a directory junction.
+        menu = self.world / "Start's Menu"
+        outside = self.tmp / "Outside"
+        menu.mkdir()
+        outside.mkdir()
+        target_exe = write(self.world / "real.exe", "MZ")
+        ps = installer._system_tool("powershell.exe", "WindowsPowerShell", "v1.0")
+        make_lnk = (
+            "$sh = New-Object -ComObject WScript.Shell; "
+            "$s = $sh.CreateShortcut($env:LNK1); $s.TargetPath = $env:TGT; $s.Save(); "
+            "$s2 = $sh.CreateShortcut($env:LNK2); $s2.TargetPath = $env:TGT; $s2.Save()"
+        )
+        lnk1 = menu / "good.lnk"
+        lnk2 = outside / "hidden.lnk"
+        r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", make_lnk],
+                           env={**os.environ, "LNK1": str(lnk1), "LNK2": str(lnk2), "TGT": str(target_exe)},
+                           capture_output=True, timeout=60, creationflags=leftovers._CREATE_NO_WINDOW)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        junc = menu / "loop"
+        jr = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(outside)], capture_output=True)
+        if jr.returncode == 0:
+            self.addCleanup(lambda: os.path.isdir(junc) and os.rmdir(junc))
+        resolved = leftovers._read_targets([str(menu)], [])
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved.get(str(lnk1).lower(), "").lower(), str(target_exe).lower())
+        if jr.returncode == 0:
+            self.assertNotIn(str(junc / "hidden.lnk").lower(), resolved)
 
 
 if __name__ == "__main__":

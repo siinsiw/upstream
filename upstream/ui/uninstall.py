@@ -90,7 +90,8 @@ def size_text(size: int) -> str:
     value = float(size)
     for unit in ("B", "KB", "MB", "GB"):
         if value < 1024 or unit == "GB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+            raw = f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+            return _ltr(num(raw))
         value /= 1024
     return ""
 
@@ -208,7 +209,11 @@ def reveal(path: str) -> bool:
     """Explorer with the item selected. It takes /select,"path" as one argument and exits with 1
     even when it worked, so the exit code is not checked."""
     try:
-        subprocess.Popen(f'explorer.exe /select,"{os.path.normpath(path)}"')
+        clean = os.path.normpath(path).replace('"', "").rstrip("\\")
+        explorer = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+        if not os.path.isfile(explorer):
+            explorer = "explorer.exe"
+        subprocess.Popen(f'"{explorer}" /select,"{clean}"')
     except OSError:
         log.warning("Could not start Explorer for %s", path)
         return False

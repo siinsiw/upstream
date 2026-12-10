@@ -221,8 +221,10 @@ class LibraryPage(QWidget):
 
         # Ctrl+A ticks the shown rows, Esc leaves select mode; a text field that has the focus keeps its own Ctrl+A.
         self._select_all_key = QShortcut(QKeySequence.SelectAll, self)
+        self._select_all_key.setContext(Qt.WidgetWithChildrenShortcut)
         self._select_all_key.activated.connect(self._ctrl_a)
         self._leave_key = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        self._leave_key.setContext(Qt.WidgetWithChildrenShortcut)
         self._leave_key.activated.connect(lambda: self.set_select_mode(False))
         self._leave_key.setEnabled(False)
 

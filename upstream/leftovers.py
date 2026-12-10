@@ -23,7 +23,7 @@ import winreg
 from ctypes import wintypes
 from dataclasses import dataclass, field
 
-from . import guard
+from . import guard, installer
 from .inventory import GUID, InstalledApp, make_ident, read_installed_apps
 
 log = logging.getLogger("upstream.leftovers")
@@ -179,6 +179,7 @@ class _Names:
                 if len(words) > len(lead) and words[:len(lead)] == lead:
                     variants.add(" ".join(words[len(lead):]))  # "Mozilla Firefox" -> "firefox"
         self.keys = {_compact(v) for v in variants} - {""}
+        self.bare_key = _compact(bare)
         self.words = set(bare.split())
         self.publisher_keys = {k for k in (_compact("".join(v)) for v in pub) if len(k) >= 4}
 
@@ -195,7 +196,9 @@ class _Names:
                     and any(len(k) >= 6 and _within_one(key, k) for k in self.keys):
                 return "fuzzy", key
         folder_key = _compact(make_ident(folder))
-        if self.words and any(len(k) >= 6 for k in self.keys) and self.words <= set(make_ident(folder).split()) \
+        if self.words and len(self.bare_key) >= 6 and self.bare_key not in _STOP \
+                and self.bare_key not in self.publisher_keys and any(w not in _STOP for w in self.words) \
+                and self.words <= set(make_ident(folder).split()) \
                 and folder_key not in _STOP and folder_key not in self.publisher_keys:
             return "fuzzy", folder_key
         return None
@@ -242,8 +245,17 @@ def _folders_of(*commands: str) -> list[str]:
 
 
 def _into(norm: str) -> re.Pattern:
-    """Text that names this normalized folder or something inside it: a path, or a command line holding one."""
-    return re.compile(r"(?:^|[\s\"'=,;(\[])" + re.escape(norm) + r"(?=$|[\\\s\"',;)\]])")
+    """Text that names this normalized folder or something inside it: a path, or a command line holding one.
+    A space ends the path only at end-of-string or before a switch (-x, /x) outside quotes, so sibling
+    folders whose names start with this one ('OpenVPN Connect' vs 'OpenVPN') never match."""
+    esc = re.escape(norm)
+    return re.compile(
+        r"(?:(?<=^)|(?<=[\s=,;(\[]))" + esc
+        + r"(?=$|[\\\",;)\]]|\s+$|\s+(?:--?[a-z][a-z0-9_-]*|/[a-z?][a-z0-9_-]*)(?:[\s=:]|$))"
+        r"|(?<=')" + esc + r"(?=[\\'])"
+        r"|(?<=\")" + esc + r"(?=[\\\"])",
+        re.I,
+    )
 
 
 def _is_link(path: str) -> bool:
@@ -399,21 +411,32 @@ def _program_of(command: str) -> str:
     return text.split(None, 1)[0] if text else ""
 
 
-def _twin_uninstaller_gone(sub: str, command: str) -> bool | None:
+def _twin_uninstaller_gone(sub: str, command: str, quiet_command: str = "") -> bool | None:
     """Whether a twin Uninstall entry's uninstaller is gone: True, False, or None when the
     command can't be checked. A bare program name (MsiExec.exe, rundll32, winget) is found by
     Windows, not in the current folder, so it is looked up on PATH instead of as a file path."""
-    program = _program_of(command)
-    if re.fullmatch(r"\{[0-9A-Fa-f-]{36}\}", sub) and (not command or "msiexec" in command.lower()):
-        return not _msi_installed(sub)
-    if not command:
+    cmds = [c for c in (command, quiet_command) if c]
+    if not cmds:
+        if re.fullmatch(r"\{[0-9A-Fa-f-]{36}\}", sub):
+            return not _msi_installed(sub)
         return True
-    if os.path.basename(program).lower() in ("msiexec", "msiexec.exe"):
-        found = GUID.search(command)   # the product is named in the command, whatever the key is called
-        return not _msi_installed(found.group(0)) if found else None
-    if re.search(r"[\\/]", program):
-        return not os.path.exists(program)
-    return False if shutil.which(program) else None
+    results = []
+    for cmd in cmds:
+        program = _program_of(cmd)
+        if re.fullmatch(r"\{[0-9A-Fa-f-]{36}\}", sub) and "msiexec" in cmd.lower():
+            results.append(not _msi_installed(sub))
+        elif os.path.basename(program).lower() in ("msiexec", "msiexec.exe"):
+            found = GUID.search(cmd)   # the product is named in the command, whatever the key is called
+            results.append(not _msi_installed(found.group(0)) if found else None)
+        elif re.search(r"[\\/]", program):
+            results.append(not os.path.exists(program))
+        else:
+            results.append(False if shutil.which(program) else None)
+    if False in results:
+        return False
+    if None in results:
+        return None
+    return True
 
 
 @dataclass
@@ -428,6 +451,7 @@ class _Entry:
     icon: str
     parent: str
     inno_path: str
+    quiet_uninstall: str = ""
 
     @property
     def key(self) -> str:
@@ -455,7 +479,8 @@ def _uninstall_entries() -> list[_Entry]:
                 entries.append(_Entry(
                     view, sub, _text(key, "DisplayName"), _text(key, "Publisher"), _text(key, "InstallLocation"),
                     _text(key, "UninstallString"), _text(key, "DisplayIcon"),
-                    _text(key, "ParentKeyName") or _text(key, "ParentDisplayName"), _text(key, "Inno Setup: App Path")))
+                    _text(key, "ParentKeyName") or _text(key, "ParentDisplayName"), _text(key, "Inno Setup: App Path"),
+                    _text(key, "QuietUninstallString")))
     return entries
 
 
@@ -489,19 +514,35 @@ def _walk_shortcuts(base: str, recursive: bool) -> dict[str, int]:
 
 def _read_targets(recursive: list[str], flat: list[str]) -> dict[str, str] | None:
     """Shortcut targets via WScript.Shell, which also understands the shortcuts
-    that MSI installers write. One PowerShell call; it only reads."""
-    def quote(path: str) -> str:
-        return "'" + path.replace("'", "''") + "'"
-
-    walk = "".join(f"Get-ChildItem -LiteralPath {quote(d)} -Filter *.lnk -File {flag}-Force | ForEach-Object {{ "
-                   "$t = ''; try { $t = $sh.CreateShortcut($_.FullName).TargetPath } catch {}; "
-                   "[Console]::Out.WriteLine($_.FullName + [char]9 + $t) }; "
-                   for d, flag in [(d, "-Recurse ") for d in recursive] + [(d, "") for d in flat])
-    script = ("$ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
-              "$sh = New-Object -ComObject WScript.Shell; " + walk)
+    that MSI installers write. One PowerShell call; it only reads. Folders arrive
+    through environment variables so no path is ever spliced into script text, and
+    the walk skips reparse points instead of using -Recurse."""
+    if not recursive and not flat:
+        return {}
+    script = (
+        "$ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+        "$sh = New-Object -ComObject WScript.Shell; $rp = [IO.FileAttributes]::ReparsePoint; "
+        "$emit = { param($f) $t = ''; try { $t = $sh.CreateShortcut($f.FullName).TargetPath } catch {}; "
+        "[Console]::Out.WriteLine($f.FullName + [char]9 + $t) }; "
+        "$stack = New-Object System.Collections.Generic.Stack[string]; "
+        "foreach ($d in ($env:UPSTREAM_LNK_REC -split \"`n\")) { if ($d) { $stack.Push($d) } }; "
+        "while ($stack.Count -gt 0) { "
+        "$dir = $stack.Pop(); "
+        "foreach ($e in (Get-ChildItem -LiteralPath $dir -Force)) { "
+        "if ($null -eq $e -or ($e.Attributes -band $rp)) { continue } "
+        "if ($e.PSIsContainer) { $stack.Push($e.FullName) } "
+        "elseif ($e.Extension -ieq '.lnk') { & $emit $e } } }; "
+        "foreach ($d in ($env:UPSTREAM_LNK_FLAT -split \"`n\")) { "
+        "if (-not $d) { continue } "
+        "foreach ($e in (Get-ChildItem -LiteralPath $d -File -Filter *.lnk -Force)) { "
+        "if ($null -ne $e -and -not ($e.Attributes -band $rp)) { & $emit $e } } }; "
+        "exit 0"
+    )
+    command = [installer._system_tool("powershell.exe", "WindowsPowerShell", "v1.0"),
+               "-NoProfile", "-NonInteractive", "-Command", script]
+    env = {**os.environ, "UPSTREAM_LNK_REC": "\n".join(recursive), "UPSTREAM_LNK_FLAT": "\n".join(flat)}
     try:
-        run = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                             capture_output=True, timeout=90, creationflags=_CREATE_NO_WINDOW)
+        run = subprocess.run(command, env=env, capture_output=True, timeout=90, creationflags=_CREATE_NO_WINDOW)
     except (OSError, subprocess.SubprocessError) as e:
         log.warning("Could not resolve shortcut targets: %s", e)
         return None
@@ -589,13 +630,13 @@ class _Scan:
                               *_folders_of(getattr(other, "uninstall_string", ""), other.icon_path)], other.name)
         own_sub = app.reg_key.partition("\\")[2].lower()
         for entry in self.entries:
-            if entry.key in known or not (entry.name or entry.location or entry.uninstall):
+            if entry.key in known or not (entry.name or entry.location or entry.uninstall or entry.quiet_uninstall):
                 continue
-            if "--uninstall-app-id" in entry.uninstall:
+            if "--uninstall-app-id" in entry.uninstall or "--uninstall-app-id" in entry.quiet_uninstall:
                 continue  # a website installed as an app: it runs from the browser's folder, it doesn't own it
             if entry.parent and entry.parent.lower() in (own_sub, app.name.lower()):
                 continue  # a part of this app's own bundle
-            raws = [entry.location, entry.inno_path, *_folders_of(entry.uninstall, entry.icon)]
+            raws = [entry.location, entry.inno_path, *_folders_of(entry.uninstall, entry.quiet_uninstall, entry.icon)]
             paths = [p for p in map(_clean, raws) if p]
             if entry.name and make_ident(entry.name) == app.ident \
                     and (not paths or any(self._overlaps(guard.normalize(p), mine) for p in paths)):
@@ -693,12 +734,15 @@ class _Scan:
         exists = os.path.isdir(path)
         why = guard.protected_path(path)
         owner = self._owner_of(norm)
-        if why or owner or (exists and _is_link(path)):
+        holds = self._holds_owner(norm)
+        if why or owner or holds or (exists and _is_link(path)):
             if exists and source != "derived":
                 if why:
                     self._add("folder", path, PROTECTED, why)
                 elif owner:
                     self._add("folder", path, PROTECTED, R_INSIDE_OTHER, {"other": owner})
+                elif holds:
+                    self._add("folder", path, PROTECTED, R_HOLDS_OTHER, {"other": holds})
                 else:
                     self._add("folder", path, PROTECTED, R_LINK)
             return
@@ -706,12 +750,8 @@ class _Scan:
             return  # already covered by a folder above it
         self.roots.append(_Root(norm, source != "derived", _into(norm)))
         if exists:
-            holds = self._holds_owner(norm)
-            if holds:
-                self._add("folder", path, PROTECTED, R_HOLDS_OTHER, {"other": holds})
-            else:
-                self._folder(path, CERTAIN if source != "derived" else LIKELY,
-                             R_ROOT if source != "derived" else R_ROOT_GUESSED, root=True)
+            self._folder(path, CERTAIN if source != "derived" else LIKELY,
+                         R_ROOT if source != "derived" else R_ROOT_GUESSED, root=True)
 
     # collecting findings -------------------------------------------------------
 
@@ -902,12 +942,13 @@ class _Scan:
     def app_paths(self):
         for hive, sub in _APP_PATHS:
             for name in _subkeys(hive, sub):
-                values = dict(_strings(hive, f"{sub}\\{name}", 16))
-                root = self._refers_to(values.get("", "")) or self._refers_to(values.get("Path", ""))
+                values = {k.lower(): v for k, v in _strings(hive, f"{sub}\\{name}", 16)}
+                default, path_val = values.get("", ""), values.get("path", "")
+                root = self._refers_to(default) or self._refers_to(path_val)
                 if not root:
                     continue
                 location = f"{hive}\\{sub}\\{name}"
-                owner = self._owner_in(values.get("", "")) or self._owner_in(values.get("Path", ""))
+                owner = self._owner_in(default) or self._owner_in(path_val)
                 if not self._protect_or("regkey", location, guard.protected_key(location), owner):
                     self._add("regkey", location, CERTAIN if root.certain else LIKELY, R_APP_PATHS)
 
@@ -937,7 +978,7 @@ class _Scan:
             location = f"{hive}\\{path}\\{entry.sub}"
             if guard.protected_key(location):
                 continue
-            gone = _twin_uninstaller_gone(entry.sub, entry.uninstall)
+            gone = _twin_uninstaller_gone(entry.sub, entry.uninstall, entry.quiet_uninstall)
             if gone is None:
                 self._add("regkey", location, PROTECTED, R_UNINSTALL_TWIN_UNCHECKED)
             elif gone:

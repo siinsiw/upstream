@@ -159,7 +159,7 @@ def _read(path) -> list[HistoryEntry]:
             continue
         try:
             entry = _entry_from(json.loads(line.decode("utf-8")))
-        except ValueError:      # not JSON, or not UTF-8 (UnicodeDecodeError is a ValueError)
+        except (ValueError, RecursionError):      # not JSON, not UTF-8, or deeply nested JSON
             continue
         if entry:
             out.append(entry)
@@ -179,7 +179,9 @@ def load(limit: int = 500) -> list[HistoryEntry]:
 
 
 def clear() -> None:
+    global _clean_file
     with _lock:
+        _clean_file = None
         for path in (_file(), _old_file()):
             try:
                 path.unlink()

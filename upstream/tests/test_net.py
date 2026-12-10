@@ -155,7 +155,8 @@ class DownloadTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         for patch in (mock.patch.object(net, "DOWNLOAD_DIR", self.dir),
-                      mock.patch.object(net, "RETRY_DELAYS", (0.01, 0.01, 0.01))):
+                      mock.patch.object(net, "RETRY_DELAYS", (0.01, 0.01, 0.01)),
+                      mock.patch.object(net, "_is_elevated", lambda: False)):
             patch.start()
             self.addCleanup(patch.stop)
         ORIGIN.reset()
@@ -353,12 +354,125 @@ class DownloadTest(unittest.TestCase):
 
     def test_stale_partial_files_are_removed_when_a_download_starts(self):
         week = time.time() - 8 * 24 * 3600
-        for name in ("old.exe.part", "old.exe.part.json", "keep.exe", "recent.exe.part"):
+        two_days = time.time() - 2 * 24 * 3600
+        for name in ("old.exe.part", "old.exe.part.json", "orphan.exe", "recent.exe", "recent.exe.part"):
             (self.dir / name).write_bytes(b"x")
-        for name in ("old.exe.part", "old.exe.part.json", "keep.exe"):
+        stale_stage = self.dir / "elevated-deadbeef1234"
+        stale_stage.mkdir()
+        (stale_stage / "old.exe").write_bytes(b"x")
+        for name in ("old.exe.part", "old.exe.part.json"):
             os.utime(self.dir / name, (week, week))
+        os.utime(self.dir / "orphan.exe", (two_days, two_days))
+        os.utime(stale_stage, (two_days, two_days))
         self.get()
-        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["keep.exe", "out.bin", "recent.exe.part"])
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["out.bin", "recent.exe", "recent.exe.part"])
+
+    def test_restarts_are_capped_and_stuck_partial_stops(self):
+        self.seed(b"\0" * 1000)
+        with mock.patch.object(net, "_attempt", side_effect=net._Restart()) as attempt:
+            with self.assertRaises(InstallError) as caught:
+                self.get()
+        self.assertEqual(caught.exception.template, "Couldn't restart the download after a partial file mismatch.")
+        self.assertEqual(attempt.call_count, net.MAX_RESTARTS + 1)
+
+        with mock.patch.object(net, "_attempt", side_effect=net._Restart()), \
+             mock.patch.object(net, "_discard", return_value=False):
+            with self.assertRaises(InstallError):
+                self.get()
+
+    def test_resumed_206_validates_last_modified_when_no_strong_etag(self):
+        ORIGIN.etag = 'W/"weak"'
+        kept = self.interrupt()
+        part, meta_path = net._part_paths(self.url())
+        meta = json.loads(meta_path.read_text("utf-8"))
+        meta["last_modified"] = "Sun, 01 Nov 2026 00:00:00 GMT"
+        meta_path.write_text(json.dumps(meta), "utf-8")
+        # Server ignores If-Range mismatch and still sends 206 with a newer Last-Modified: client must restart.
+        orig_honour = ORIGIN.honour_range
+        with mock.patch.object(net, "_validator", lambda m: ORIGIN.last_modified):
+            dest = self.get(sha=SHA)
+        self.assertEqual(dest.read_bytes(), DATA)
+        self.assertEqual(len(ORIGIN.requests), 2)
+        self.assertEqual(ORIGIN.requests[0][1], f"bytes={kept}-")
+        self.assertIsNone(ORIGIN.requests[1][1])
+        ORIGIN.honour_range = orig_honour
+
+    def test_safe_name_and_name_from_edge_cases(self):
+        for reserved in ("CON", "nul.exe", "AUX.msi", "PRN", "com1.exe", "LPT9.bin"):
+            safe = net._safe_name(reserved)
+            self.assertTrue(safe.startswith("_"), reserved)
+        resp = mock.Mock(
+            url="https://example.test/files/My%20App.exe?token=1#frag",
+            headers={"Content-Disposition": "attachment; FILENAME*=UTF-8''Cool%20Tool.exe"},
+        )
+        self.assertEqual(net._name_from(resp), "Cool Tool.exe")
+        resp2 = mock.Mock(url="https://example.test/files/My%20App.exe#frag", headers={})
+        self.assertEqual(net._name_from(resp2), "My App.exe")
+
+    def test_elevated_download_stages_in_randomized_subfolder(self):
+        created = []
+
+        def fake_admin_dir(p):
+            created.append(p)
+            p.mkdir(parents=True, exist_ok=True)
+
+        with mock.patch.object(net, "_is_elevated", lambda: True), \
+             mock.patch.object(net, "_create_admin_dir", fake_admin_dir):
+            dest = self.get(sha=SHA)
+        self.assertEqual(dest.read_bytes(), DATA)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(dest.parent, created[0])
+        self.assertTrue(dest.parent.name.startswith(net._ELEVATED_PREFIX))
+        self.assertEqual(dest.parent.parent, self.dir)
+
+    def test_region_block_403_451_and_html_content_type(self):
+        for code in (403, 451):
+            ORIGIN.faults = [{"status": code}]
+            with self.subTest(code=code), self.assertRaises(InstallError) as caught:
+                self.get()
+            self.assertIn("region block", caught.exception.template)
+        html_resp = FakeResponse(b"<html>Blocked</html>", "https://example.test/app.exe")
+        html_resp.headers["Content-Type"] = "text/html; charset=utf-8"
+        with mock.patch.object(net, "urlopen", lambda *a, **k: html_resp):
+            with self.assertRaises(InstallError) as caught:
+                self.get()
+        self.assertIn("region block", caught.exception.template)
+
+    def test_local_proxy_connection_refused_is_classified_immediately(self):
+        self.addCleanup(net.configure, None)
+        net.configure(FakeSettings(proxy={"mode": "custom", "url": "127.0.0.1:10809"}))
+        err = urllib.error.URLError(ConnectionRefusedError(10061, "Connection refused"))
+        with mock.patch.object(net, "urlopen", side_effect=err) as opener:
+            with self.assertRaises(InstallError) as caught:
+                self.get()
+        self.assertEqual(caught.exception.template,
+                         "The local proxy ({proxy}) isn't running — check your VPN or proxy settings.")
+        self.assertEqual(caught.exception.values, {"proxy": "127.0.0.1:10809"})
+        self.assertEqual(opener.call_count, 1)
+
+    def test_disk_space_preflight_raises_disk_full(self):
+        low = mock.Mock(free=100 * 1024 * 1024)
+        with mock.patch.object(net.shutil, "disk_usage", return_value=low):
+            with self.assertRaises(net.DiskFullError) as caught:
+                self.get()
+        self.assertEqual(caught.exception.template, "Not enough free disk space to download this update.")
+        tight = mock.Mock(free=600 * 1024 * 1024)
+        with mock.patch.object(net.shutil, "disk_usage", return_value=tight):
+            with self.assertRaises(net.DiskFullError):
+                net.download(self.url(), "out.bin", self.record, expected_size=550 * 1024 * 1024)
+
+    def test_progress_callback_receives_speed_when_accepted(self):
+        seen = []
+
+        def on_progress(done, total, *, speed_bps=0.0):
+            seen.append((done, total, speed_bps))
+
+        net.download(self.url(), "out.bin", on_progress)
+        self.assertTrue(seen)
+        self.assertEqual(seen[-1][:2], (len(DATA), len(DATA)))
+        self.assertIsInstance(seen[-1][2], float)
+        self.assertEqual(net.format_bytes(1536), "1.5 KB")
+        self.assertEqual(net.format_speed(2 * 1024 * 1024), "2.0 MB/s")
 
     def test_cannot_write_the_result(self):
         (self.dir / "out.bin").mkdir()          # a folder in the way: os.replace cannot overwrite it
@@ -473,6 +587,27 @@ class RedirectPolicyTest(unittest.TestCase):
             opener = net._build_opener(mode, "127.0.0.1:3128")
             redirectors = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
             self.assertEqual([type(h) for h in redirectors], [net._SafeRedirect], mode)
+            forbidden = (urllib.request.FileHandler, urllib.request.FTPHandler, urllib.request.DataHandler)
+            self.assertFalse(any(isinstance(h, forbidden) for h in opener.handlers), mode)
+
+    def test_opener_refuses_file_and_data_schemes(self):
+        opener = net._build_opener("none", "")
+        for url in ("file:///C:/Windows/win.ini", "data:text/plain,hello", "ftp://example.test/a"):
+            with self.subTest(url=url), self.assertRaises(urllib.error.URLError):
+                opener.open(url)
+
+    def test_cross_origin_redirect_strips_authorization_and_cookie(self):
+        req = urllib.request.Request("https://a.test/x", headers={"Authorization": "Bearer secret", "Cookie": "sid=1", "X-Keep": "ok"})
+        cross = net._SafeRedirect().redirect_request(req, io.BytesIO(), 302, "Found", http.client.HTTPMessage(), "https://b.test/y")
+        self.assertFalse(cross.has_header("Authorization"))
+        self.assertFalse(cross.has_header("Cookie"))
+        self.assertEqual(cross.get_header("X-keep"), "ok")
+        port_diff = net._SafeRedirect().redirect_request(req, io.BytesIO(), 302, "Found", http.client.HTTPMessage(), "https://a.test:8443/y")
+        self.assertFalse(port_diff.has_header("Authorization"))
+        self.assertFalse(port_diff.has_header("Cookie"))
+        same = net._SafeRedirect().redirect_request(req, io.BytesIO(), 302, "Found", http.client.HTTPMessage(), "https://a.test/y")
+        self.assertEqual(same.get_header("Authorization"), "Bearer secret")
+        self.assertEqual(same.get_header("Cookie"), "sid=1")
 
     def test_the_opener_stops_at_the_refused_hop_and_follows_the_safe_one(self):
         opener = net._build_opener("none", "")
@@ -512,7 +647,9 @@ class SecureDownloadTest(unittest.TestCase):
         def fake_urlopen(req, timeout=20):
             self.opened.append(req.full_url)
             return FakeResponse(self.BODY, self.ends_at or req.full_url)
-        for patch in (mock.patch.object(net, "DOWNLOAD_DIR", self.dir), mock.patch.object(net, "urlopen", fake_urlopen)):
+        for patch in (mock.patch.object(net, "DOWNLOAD_DIR", self.dir),
+                      mock.patch.object(net, "urlopen", fake_urlopen),
+                      mock.patch.object(net, "_is_elevated", lambda: False)):
             patch.start()
             self.addCleanup(patch.stop)
         self.addCleanup(net.log.setLevel, net.log.level)
@@ -550,6 +687,11 @@ class SecureDownloadTest(unittest.TestCase):
         self.assertRefused("https://downloads.example.test/app.exe")
         self.assertEqual(len(self.opened), 1)
         self.assertEqual(self.get("https://downloads.example.test/app.exe", self.SHA).read_bytes(), self.BODY)
+
+    def test_non_http_schemes_are_refused_even_on_loopback_or_with_a_hash(self):
+        for url in ("file://localhost/C:/a.exe", "ftp://127.0.0.1/a.exe", "file:///C:/a.exe"):
+            self.assertFalse(net.is_secure(url), url)
+            self.assertRefused(url, self.SHA)
 
     def test_loopback_urls_are_exempt(self):
         for url in ("http://127.0.0.1:8080/app.exe", "http://localhost/app.exe", "http://[::1]:8080/app.exe"):
@@ -821,11 +963,12 @@ class PreflightTest(unittest.TestCase):
                 self.assertIn(template, net.PREFLIGHT_REFUSALS)
         self.assertEqual(self.questions, [])
 
-    def test_an_unattended_job_does_not_overwrite_a_yes_the_user_gave(self):
+    def test_an_unattended_job_does_not_use_or_overwrite_a_yes_the_user_gave(self):
         self.metered = True
         net.preflight(self.ctx(bulk=True))                      # the user said yes to the batch
-        net.preflight(self.ctx(bulk=True, auto=True))
-        net.preflight(self.ctx(bulk=True))
+        with self.assertRaises(Cancelled):
+            net.preflight(self.ctx(bulk=True, auto=True))       # unattended must not inherit the user's batch yes
+        net.preflight(self.ctx(bulk=True))                      # user's batch yes is still intact
         self.assertEqual(len(self.questions), 1)
 
     def test_the_refusals_are_translated(self):

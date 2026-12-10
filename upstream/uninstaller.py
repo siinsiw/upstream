@@ -193,6 +193,10 @@ def _usable_root(path: str) -> bool:
 
 # --- command lines ---------------------------------------------------------------
 
+def _is_abs_path(path: str) -> bool:
+    return bool(re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", path))
+
+
 def _split_command(raw: str) -> tuple[str, str]:
     """(program, argument text) of a registry command. Unquoted program paths that
     contain spaces are common (C:\\Program Files\\X\\uninst.exe /S): take the
@@ -203,12 +207,13 @@ def _split_command(raw: str) -> tuple[str, str]:
     first = _argv(text)[0]
     if text.startswith('"'):
         return first, text[len(first) + 2:].strip()
-    for stop in [m.start() for m in re.finditer(r"\s", text)] + [len(text)]:
-        if os.path.isfile(text[:stop]):
-            return text[:stop], text[stop:].strip()
-    named = re.match(r"(.+?\.(?:exe|bat|cmd|com))(?=\s|$)", text, re.I)
-    if named:
-        return named.group(1), text[named.end():].strip()
+    if _is_abs_path(text):
+        for stop in [m.start() for m in re.finditer(r"\s", text)] + [len(text)]:
+            if os.path.isfile(text[:stop]):
+                return text[:stop], text[stop:].strip()
+        named = re.match(r"(.+?\.(?:exe|bat|cmd|com))(?=\s|$)", text, re.I)
+        if named:
+            return named.group(1), text[named.end():].strip()
     return first, text[len(first):].strip()
 
 
@@ -290,10 +295,11 @@ def _hosts_upstream(app: InstalledApp, programs: list[str], winget_id: str | Non
         return "self"
     frozen = bool(getattr(sys, "frozen", False))
     run_dir = os.path.dirname(sys.executable)
-    roots = [r for r in (folder_path(app.install_location), *(os.path.dirname(p) for p in programs)) if _usable_root(r)]
+    abs_programs = [p for p in programs if _is_abs_path(p)]
+    roots = [r for r in (folder_path(app.install_location), *(os.path.dirname(p) for p in abs_programs)) if _usable_root(r)]
     if any(_under(mine, root) for root in roots for mine in (sys.executable, sys.base_prefix)):
         return "self" if frozen else "python"
-    if _usable_root(run_dir) and any(_under(p, run_dir) for p in programs):
+    if _usable_root(run_dir) and any(_under(p, run_dir) for p in abs_programs):
         return "self"
     if not frozen and _is_running_python(app, winget_id):
         return "python"
@@ -361,14 +367,15 @@ def plan(app: InstalledApp, winget_id: str | None = None, prefer_silent: bool = 
         code = found.group(0) if found else None
     if code:
         # The registered string is often /I (repair), so it is never used for MSI.
-        return UninstallPlan(app, "msi", "msiexec.exe",
+        return UninstallPlan(app, "msi", installer._system_tool("msiexec.exe"),
                              f"/x {code} /passive /norestart" if prefer_silent else f"/x {code} /norestart",
                              prefer_silent, notes=notes)
 
     if _is_exe(program, "winget", "winget.exe"):   # portable packages register "winget uninstall --product-code ..."
         if not shutil.which("winget"):
             return _blocked(app, *no_winget)
-        return UninstallPlan(app, "winget", "winget", _with(args, "--silent", "--disable-interactivity"),
+        return UninstallPlan(app, "winget", "winget",
+                             _with(args, "--silent", "--accept-source-agreements", "--disable-interactivity"),
                              True, notes=notes)
 
     subkey = app.reg_key.rsplit("\\", 1)[-1]
@@ -390,12 +397,46 @@ def plan(app: InstalledApp, winget_id: str | None = None, prefer_silent: bool = 
         if kind == "nullsoft":
             # _?= keeps NSIS from relaunching out of %TEMP%, which would hide its real exit code.
             # It must be last and unquoted, even with spaces in the folder.
-            params = _with(args, "/S", case=True)
-            folder = os.path.dirname(program)
-            if folder and not any(t.startswith("_?=") for t in _tokens(args)):
-                params = f"{params} _?={folder}".strip()
+            found_dir = re.search(r"(?:^|\s)_\?=", args)
+            if found_dir:
+                before = args[:found_dir.start()].strip()
+                tail = args[found_dir.start():].strip()
+                params = f"{_with(before, '/S', case=True)} {tail}".strip()
+            else:
+                params = _with(args, "/S", case=True)
+                folder = os.path.dirname(program)
+                if folder:
+                    params = f"{params} _?={folder}".strip()
             return UninstallPlan(app, "nullsoft", program, params, True, notes=notes)
     return UninstallPlan(app, "interactive", program, args, False, notes=notes)
+
+
+def can_force_remove(app: InstalledApp, winget_id: str | None = None) -> tuple[bool, str, dict]:
+    """Whether an app with a missing or absent uninstaller may proceed straight to leftover cleanup.
+    Returns (allowed, template, values). Never allows Upstream, its Python, winget/Store apps,
+    Windows components, or apps with a working uninstaller."""
+    wid = winget_id or _store_id(app)
+    quiet, regular = _commands(app)
+    block = _static_block(app, wid, [p for p, _ in (quiet, regular) if p])
+    if block:
+        return False, block[0], block[1]
+    values = {"name": app.name}
+    q_program, _ = quiet
+    program, args = regular
+    if _is_store(app) or _is_exe(program, "winget", "winget.exe") or _is_exe(q_program, "winget", "winget.exe"):
+        return False, "{name} is managed by winget and can't be force-removed.", values
+    code = app.product_code
+    if not code and _is_exe(program, "msiexec", "msiexec.exe"):
+        found = GUID.search(args)
+        code = found.group(0) if found else None
+    if code:
+        return False, "{name} has a working uninstaller.", values
+    if (q_program and not _missing(q_program)) or (program and not _missing(program)):
+        return False, "{name} has a working uninstaller.", values
+    missing_path = program or q_program
+    if missing_path:
+        return True, "The uninstaller for {name} is missing: {path}", {"name": app.name, "path": missing_path}
+    return True, "{name} has no uninstaller registered with Windows.", values
 
 
 # --- verifying -------------------------------------------------------------------

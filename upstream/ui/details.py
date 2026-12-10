@@ -15,23 +15,23 @@ from dataclasses import dataclass
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
+    QPushButton, QScrollArea, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from .. import details
 from ..context import CancelToken
-from ..i18n import N_, SOURCE_LABELS, num, render, tr
+from ..i18n import N_, SOURCE_LABELS, isolate, num, render, tr
 from ..scanner import AppStatus
-from .theme import current, letter_avatar, repolish
+from .theme import apply_window_chrome, current, letter_avatar, repolish
 from .widgets import ElidedLabel, direction_of, ui_is_rtl
 
 log = logging.getLogger("upstream.ui.details")
 
 WIDTH = 660
 LABEL_WIDTH = 128
-NOTES_LIMIT = 4000
-NOTES_HEIGHT = 120
+NOTES_LIMIT = 12000
+NOTES_HEIGHT = 156
 LINK_CHARS = 64
 ARCH_LABELS = {"x64": N_("64-bit"), "x86": N_("32-bit")}
 SCOPE_LABELS = {"machine": N_("All users"), "user": N_("Current user only")}
@@ -74,6 +74,7 @@ def _shorten(url: str) -> str:
 
 class DetailsDialog(QDialog):
     ready = Signal()    # the background work (installer family, size, signature) has finished
+    busy_changed = Signal(bool)    # Repair or Modify started / finished: MainWindow tracks it in is_busy()
 
     def __init__(self, status: AppStatus, parent=None, icon: QPixmap | None = None,
                  updates_running: Callable[[], bool] | bool = False):
@@ -208,7 +209,7 @@ class DetailsDialog(QDialog):
         app = self.app
         self.setWindowTitle(tr("Details — {name}", name=app.name))
         meta = [tr("Version {version}", version=app.version)] if app.version else []
-        meta.append(app.publisher or tr("Unknown publisher"))
+        meta.append(isolate(app.publisher or tr("Unknown publisher")))
         self.subtitle.set_full_text(" · ".join(meta))
         self.repair_btn.setText(tr("Repair"))
         self.modify_btn.setText(tr("Modify"))
@@ -336,8 +337,16 @@ class DetailsDialog(QDialog):
             lay.addSpacing(2)
             lay.addWidget(self._muted(tr("Release notes")))
             notes = upd.notes[:NOTES_LIMIT].strip()
-            box = QPlainTextEdit(notes)
+            box = QTextBrowser()
             box.setReadOnly(True)
+            box.setOpenLinks(False)
+            box.setOpenExternalLinks(False)
+            box.document().setDefaultStyleSheet(
+                "code { font-family: Consolas, monospace; font-size: 9pt; } "
+                "h1, h2, h3 { font-size: 11pt; margin-top: 4px; margin-bottom: 4px; }"
+            )
+            box.anchorClicked.connect(lambda url: self._open_link(url.toString()))
+            box.setMarkdown(notes)
             box.setFixedHeight(NOTES_HEIGHT)
             box.setLayoutDirection(direction_of(notes))
             lay.addWidget(box)
@@ -491,6 +500,7 @@ class DetailsDialog(QDialog):
 
     def _begin(self, kind: str, template: str, values: dict | None = None):
         self._busy = kind
+        self.busy_changed.emit(True)
         self._refresh_buttons()
         self._say_status(template, values, "muted")
 
@@ -553,6 +563,7 @@ class DetailsDialog(QDialog):
 
     def _on_action_done(self, kind: str, ok: bool, template: str, values: dict):
         self._busy, self._repair_cancel = "", None
+        self.busy_changed.emit(False)
         self._refresh_buttons()
         tone = "accent" if ok else "muted" if template in details.NEUTRAL else "danger"
         self._say_status(template, values, tone)
@@ -576,6 +587,10 @@ class DetailsDialog(QDialog):
             QDesktopServices.openUrl(QUrl(url))
 
     # -- closing and events ---------------------------------------------
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_window_chrome(self)
+
     def changeEvent(self, event):
         if event.type() == QEvent.LanguageChange and hasattr(self, "scroll"):
             self.retranslate()
@@ -585,4 +600,7 @@ class DetailsDialog(QDialog):
         self._stop.cancel()
         if self._repair_cancel is not None:     # the repair carries on in Windows Installer; only the waiting ends
             self._repair_cancel.cancel()
+        if self._busy:
+            self._busy = ""
+            self.busy_changed.emit(False)
         super().done(result)

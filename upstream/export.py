@@ -26,7 +26,7 @@ WINGET_SCHEMA = "https://aka.ms/winget-packages.schema.2.0.json"
 WINGET_SOURCE = {"Argument": "https://cdn.winget.microsoft.com/cache", "Identifier": "Microsoft.Winget.Source_8wekyb3d8bbwe",
                  "Name": "winget", "Type": "Microsoft.PreIndexed.Package"}
 _NOT_INSTALLED = "WINGET\\NEW\\"       # discover.status_for(): a package the user has not installed yet
-_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r", "\n")
 _WINGET_ID = re.compile(r"^[^\s\\/\"<>|…]+\.[^\s\\/\"<>|…]+$")   # Publisher.Package; ARP\... and MSIX\... are not importable
 
 
@@ -117,14 +117,14 @@ def _record(status) -> dict:
 
 
 def _cell(text: str) -> str:
-    """A spreadsheet runs text that starts with = + - @ as a formula; app names come from other people's installers."""
-    return "'" + text if text.startswith(_FORMULA_START) else text
+    """A spreadsheet runs text that starts with = + - @ (even after spaces) as a formula; app names come from other people's installers."""
+    return "'" + text if text.startswith(_FORMULA_START) or text.lstrip().startswith(_FORMULA_START) else text
 
 
 def _json_bytes(statuses) -> bytes:
     doc = {"format": "upstream-apps", "version": 1, "exported": datetime.now(timezone.utc).isoformat(timespec="seconds"),
            "apps": [_record(s) for s in statuses]}
-    return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8", errors="replace")
 
 
 def _csv_bytes(statuses) -> bytes:
@@ -135,7 +135,7 @@ def _csv_bytes(statuses) -> bytes:
         r = _record(s)
         writer.writerow([_cell(str(r[key] or "")) for key in
                          ("name", "version", "publisher", "scope", "arch", "winget_id", "github_repo")])
-    return out.getvalue().encode("utf-8-sig")
+    return out.getvalue().encode("utf-8-sig", errors="replace")
 
 
 def _winget_bytes(statuses) -> bytes:
@@ -143,14 +143,22 @@ def _winget_bytes(statuses) -> bytes:
            "CreationDate": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
            "Sources": [{"Packages": [{"PackageIdentifier": _winget_id(s)} for s in statuses],
                         "SourceDetails": dict(WINGET_SOURCE)}]}
-    return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8", errors="replace")
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
     """Temp file next to the target, then replace: a failure leaves the old file (or nothing) and no half-written list."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".up-", suffix=".tmp")
     try:
-        with os.fdopen(fd, "wb") as f:
+        try:
+            f = os.fdopen(fd, "wb")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())

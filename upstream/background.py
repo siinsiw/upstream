@@ -68,6 +68,8 @@ class Background(QObject):
         self._last_attempt = -math.inf
         self._auto_keys: dict[str, str] = {}    # uid -> "ident@version" of the automatic updates still running
         self._blind_scans = 0
+        self._closing = False
+        self._close_check_pending = False
 
     # -- life cycle -----------------------------------------------------
     def start(self, minimized: bool = False) -> None:
@@ -142,13 +144,30 @@ class Background(QObject):
             self.window.show_and_raise()    # a hidden window with no tray icon could not be reached again
         log.info("Tray icon removed")
 
-    def eventFilter(self, watched, event):
-        if watched is self.window and event.type() == QEvent.Type.Close:
+    def _schedule_close_check(self):
+        if not self._close_check_pending:
+            self._close_check_pending = True
             QTimer.singleShot(0, self._after_close)
+
+    def eventFilter(self, watched, event):
+        if watched is self.window:
+            etype = event.type()
+            if etype == QEvent.Type.Close:
+                self._closing = True
+                self._schedule_close_check()
+            elif etype == QEvent.Type.Hide and self._closing and not event.spontaneous():
+                self._schedule_close_check()
+            elif etype == QEvent.Type.WindowUnblocked and self._closing:
+                self._schedule_close_check()
         return False
 
     def _after_close(self):
-        if self.tray is not None and not self.window.isVisible() and not self.should_hide_on_close():
+        self._close_check_pending = False
+        if QApplication.activeModalWidget() is not None:
+            return
+        closing = self._closing
+        self._closing = False
+        if closing and self.tray is not None and not self.window.isVisible() and not self.should_hide_on_close():
             self.window.quit_app()
 
     # -- schedule -------------------------------------------------------
@@ -249,12 +268,13 @@ class Background(QObject):
         fresh = [s for s in statuses if _key(s) not in told]
         if not fresh:
             return
-        self._remember("notified", [_key(s) for s in fresh])
         if self._window_active():
+            self._remember("notified", [_key(s) for s in fresh])
             log.info("%d new updates, not announced: the window is open", len(fresh))
             return
         fresh.sort(key=lambda s: s.app.name.casefold())
-        self.notify(*_message(fresh))
+        if self.notify(*_message(fresh)):
+            self._remember("notified", [_key(s) for s in fresh])
 
     def _window_active(self) -> bool:
         return bool(self.window.isActiveWindow())
@@ -278,8 +298,12 @@ class Background(QObject):
     def _auto_skip(self, s, tried: list[str]) -> str | None:
         """Why this update must not install by itself, or None. The cheap checks come first:
         looking for running processes walks the process list."""
-        if s.pin or pins.pin_for(self.settings, s.app.ident):
+        pin = pins.pin_for(self.settings, s.app.ident) or s.pin
+        if pin and pins.blocks(pin, s.app.version, s.update.version):
             return "pinned"     # the status can be older than the pin: a recheck is skipped while a scan runs
+        held_until = getattr(s.update, "held_until", 0)
+        if isinstance(held_until, (int, float)) and not isinstance(held_until, bool) and held_until > time.time():
+            return "holding new release"
         if _key(s) in tried:
             return "already tried for this version (a failed or declined install is not repeated unattended)"
         if s.update.source == "site" and not s.update.download_url and not s.fallbacks:
@@ -318,10 +342,11 @@ class Background(QObject):
     def auto_finished(self, uid: str, ok: bool, template: str = "") -> None:
         """The window calls this when any update job ends. For an update Background queued it takes the version
         back out of auto_tried if the job was turned away before it began by the connection policy (metered, or low
-        battery): that says nothing about the update, so the next check tries it again. Any other end, good or bad,
-        keeps the version tried. A uid Background did not queue is ignored."""
+        battery) or because the app was still running: that says nothing about the update, so the next check tries it
+        again. Any other end, good or bad, keeps the version tried. A uid Background did not queue is ignored."""
         key = self._auto_keys.pop(uid, None)
-        if key is None or ok or not isinstance(template, str) or template not in net.PREFLIGHT_REFUSALS:
+        retryable = (*net.PREFLIGHT_REFUSALS, "Update cancelled: {name} is still running.")
+        if key is None or ok or not isinstance(template, str) or template not in retryable:
             return
         kept = [k for k in self._remembered("auto_tried") if k != key]
         self._save("auto_tried", kept)

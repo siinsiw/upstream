@@ -82,7 +82,7 @@ PRODUCTS: tuple[Product, ...] = (
              (r"Microsoft \.NET (?:Core )?(?:Runtime|SDK|Host|Host FX Resolver|AppHost Pack|Targeting Pack|Toolset)\b.*",
               r"Microsoft (?:ASP\.NET Core|Windows Desktop Runtime)\b.*"),
              (rf"Microsoft\.DotNet\.(?:Runtime|SDK|DesktopRuntime|AspNetCore|HostingBundle)(?:\.{_VERSION})?",)),
-    _product("powershell", "PowerShell", (r"PowerShell \d+(?:-(?:x64|x86|arm64))?",), (r"Microsoft\.PowerShell",)),
+    _product("powershell", "PowerShell", (rf"PowerShell {_VERSION}(?:-(?:x64|x86|arm64))?",), (r"Microsoft\.PowerShell",)),
     _product("eclipse-temurin", "Eclipse Temurin", (r"Eclipse Temurin (?:JDK|JRE) with Hotspot .*",),
              (r"EclipseAdoptium\.Temurin\.\d+\.(?:JDK|JRE)",)),
     _product("microsoft-build-of-openjdk", "Microsoft Build of OpenJDK",
@@ -91,7 +91,7 @@ PRODUCTS: tuple[Product, ...] = (
     _product("mysql", "MySQL", (r"MySQL Server \d+\.\d+",)),
     _product("mariadb", "MariaDB", (rf"MariaDB \d+\.\d+{_BITS}",), (rf"MariaDB\.Server(?:\.{_VERSION})?",)),
     _product("postgresql", "PostgreSQL", (rf"PostgreSQL {_VERSION}{_BITS}",), (r"PostgreSQL\.PostgreSQL(?:\.\d+)?",)),
-    _product("mongodb", "MongoDB", (r"MongoDB \d+\.\d+.*",), (rf"MongoDB\.Server(?:\.{_VERSION})?",)),
+    _product("mongodb", "MongoDB", (r"MongoDB (?!.*\bCompass\b)\d+\.\d+.*",), (rf"MongoDB\.Server(?:\.{_VERSION})?",)),
     _product("redis", "Redis", (rf"Redis(?: {_VERSION})?",)),
     _product("nginx", "nginx", (rf"nginx(?: {_VERSION})?",)),
     _product("firefox", "Firefox", (rf"Mozilla Firefox(?: ESR)?(?: {_VERSION})?{_BITS}",),
@@ -100,7 +100,7 @@ PRODUCTS: tuple[Product, ...] = (
     _product("notepad-plus-plus", "Notepad++", (rf"Notepad\+\+{_BITS}",), (r"Notepad\+\+\.Notepad\+\+",),
              rolling=True),
     _product("libreoffice", "LibreOffice", (rf"LibreOffice {_VERSION}",), (r"TheDocumentFoundation\.LibreOffice",)),
-    _product("virtualbox", "VirtualBox", (rf"Oracle VM VirtualBox {_VERSION}",), (r"Oracle\.VirtualBox",)),
+    _product("virtualbox", "VirtualBox", (rf"Oracle (?:VM )?VirtualBox {_VERSION}",), (r"Oracle\.VirtualBox",)),
     _product("wireshark", "Wireshark", (rf"Wireshark {_VERSION}(?: \S+)?",), (r"WiresharkFoundation\.Wireshark",)),
 )
 
@@ -132,6 +132,20 @@ _FEATURE_WORDS = {"scanner", "scanners", "scan", "scans", "scanning", "checker",
                   "setting", "settings", "option", "options", "page", "panel", "tab", "menu", "toggle"}
 _FALSE_POSITIVE = re.compile(r"\bfalse[\s-]+positives?\b", re.I)
 _UNTICKED = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+\[\s?\]")     # a task-list line nobody ticked: "- [ ] Security fix"
+# Explicit denials that apply to a CVE/GHSA id itself (not bug descriptions like "token was not validated (CVE-...)").
+_ID_NEGATION = re.compile(
+    r"\b(?:"
+    r"(?:not|never|neither|nor)\s+(?:affected|impacted|vulnerable|subject|related|exposed|susceptible)\b"
+    r"|(?:does|do|did|will|would|can|could|may|might|should)\s+not\s+"
+    r"(?:fix|patch|address|resolve|mitigate|remediate|affect|impact|apply|include|contain)\b"
+    r"|(?:doesn't|don't|didn't|won't|wouldn't|can't|cannot|couldn't|shouldn't)\s+"
+    r"(?:fix|patch|address|resolve|mitigate|remediate|affect|impact|apply|include|contain)\b"
+    r"|not\s+(?:fixing|patching|addressing|resolving|a\s+fix\s+for|applicable\s+to)\b"
+    r"|without\s+(?:fixing|patching|addressing|resolving)\b"
+    r"|unaffected\s+by\b"
+    r")",
+    re.I,
+)
 
 
 def _sentence(text: str, start: int, end: int) -> str:
@@ -159,6 +173,13 @@ def _negated(words: list[str]) -> bool:
     return False
 
 
+def _id_negated(text: str, start: int) -> bool:
+    """True only when the clause directly denies that this release fixes or is affected by the advisory id."""
+    clause = re.split(r"[.!?;,\n]", text[max(0, start - 80):start])[-1]
+    clause = _NOT_NEGATING.sub(" ", clause.replace("’", "'").lower())
+    return _ID_NEGATION.search(clause) is not None
+
+
 def _normal_id(found: str) -> str:
     return found.upper() if found[:3].upper() == "CVE" else "GHSA-" + found[5:].lower()
 
@@ -169,7 +190,7 @@ def _scan_notes(notes: str) -> tuple[list[str], bool]:
     ids: list[str] = []
     phrase = False
     for m in _ID.finditer(notes):
-        if _negated(_words_before(notes, m.start())):
+        if _id_negated(notes, m.start()):
             continue
         found = _normal_id(m.group(1))
         if found not in ids:

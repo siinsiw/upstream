@@ -168,4 +168,8 @@ FA: dict[str, str] = {
     "Left alone": "دست‌نخورده",
     "Uninstalls are still running. Closing this window stops the rest of the list, but the one in progress keeps going and Upstream will no longer show how it went.":
         "حذف برنامه‌ها هنوز در جریان است. بستن این پنجره بقیهٔ فهرست را متوقف می‌کند، ولی حذفی که در جریان است ادامه پیدا می‌کند و Upstream دیگر نتیجه‌اش را نشان نمی‌دهد.",
+    "{name} is managed by winget and can't be force-removed.":
+        "مدیریت {name} با winget است و نمی‌شود آن را به‌اجبار حذف کرد.",
+    "{name} has a working uninstaller.":
+        "برنامهٔ {name} حذف‌کنندهٔ سالمی دارد.",
 }

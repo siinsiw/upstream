@@ -73,13 +73,13 @@ class SamePublisherTest(TrustTestCase):
                 with self.subTest(a=x, b=y):
                     self.assertFalse(trust._same_publisher(x, y))
 
-    def test_registry_text_only_has_to_be_contained_in_the_signer_name(self):
-        for text, signer in [("Notepad++", "Notepad++ Team"), ("Google LLC", "Google Updates Ltd"),
-                             ("Demo Software Inc.", "Demo Software Europe GmbH")]:
+    def test_registry_text_also_requires_exact_normalized_match(self):
+        for text, signer in [("Demo Software Inc.", "Demo Software LLC"), ("VideoLAN", "VideoLAN, Inc.")]:
             with self.subTest(text=text, signer=signer):
                 self.assertTrue(trust._same_publisher(text, signer, strong=False))
-        for text, signer in [("Notepad++ Team", "Notepad++"), ("Google Updates Ltd", "Google LLC"),
-                             ("Mozilla Foundation", "Mozilla Corporation")]:
+        for text, signer in [("VideoLAN", "Evil Fake VideoLAN Holdings"), ("Notepad++", "Notepad++ Team"),
+                             ("Google LLC", "Google Updates Ltd"), ("Demo Software Inc.", "Demo Software Europe GmbH"),
+                             ("Notepad++ Team", "Notepad++"), ("Mozilla Foundation", "Mozilla Corporation")]:
             with self.subTest(text=text, signer=signer):
                 self.assertFalse(trust._same_publisher(text, signer, strong=False))
 
@@ -167,8 +167,9 @@ class UnattendedTest(TrustTestCase):
         d = self.check("Valid", "New Owner Ltd", signers_approved={"demo app": ["New Owner Ltd"]})
         self.assertEqual(d.action, "allow")
 
-    def test_the_registry_publisher_is_enough_of_a_baseline_when_the_signature_is_valid_and_contains_it(self):
-        self.assertEqual(self.check("Valid", "Demo Software Europe GmbH", installed="").action, "allow")
+    def test_the_registry_publisher_alone_is_never_enough_for_an_unattended_baseline(self):
+        self.assertEqual(self.check("Valid", "Demo Software Inc.", installed="").action, "block")
+        self.assertEqual(self.check("Valid", "Demo Software Europe GmbH", installed="").action, "block")
 
     def test_everything_else_is_blocked_with_a_reason_and_never_asked(self):
         cases = [("NotSigned", ""), ("Valid", "Mallory Ltd"), ("NotTrusted", "Demo Software Inc"),
@@ -245,8 +246,22 @@ class NoBaselineTest(TrustTestCase):
     def test_valid_signatures_are_unaffected(self):
         self.assertEqual(self.evaluate("Valid", "Anyone Ltd", app=make_app(publisher="")).action, "allow")
         self.assertEqual(self.evaluate("Valid", "", app=make_app(publisher="")).action, "allow")
-        self.assertEqual(self.evaluate("Valid", "Demo Software Europe GmbH").action, "allow")
+        self.assertEqual(self.evaluate("Valid", "Demo Software Inc").action, "allow")
+        self.assertEqual(self.evaluate("Valid", "Demo Software Europe GmbH").action, "ask")
         self.assertEqual(self.evaluate("Valid", "Mallory Ltd").action, "ask")
+
+    def test_failed_installed_lookup_does_not_fail_open_as_unsigned(self):
+        app = make_app(publisher="")
+        with mock.patch.object(trust, "_installed_signer", return_value=trust._Unconfirmed("")):
+            self.assertEqual(trust.evaluate(FakeSettings(publisher_policy="block"), app, "NotSigned", "").action, "block")
+            self.assertEqual(trust.evaluate(FakeSettings(publisher_policy="ask"), app, "NotSigned", "").action, "ask")
+            self.assertEqual(trust.evaluate(FakeSettings(publisher_policy="block"), app, "Valid", "Anyone Ltd").action, "block")
+            self.assertEqual(trust.evaluate(FakeSettings(publisher_policy="ask"), app, "Valid", "Anyone Ltd").action, "ask")
+            self.assertEqual(trust.evaluate(FakeSettings(publisher_policy="block"), app, "Unknown", "").action, "block")
+        app_pub = make_app(publisher="Demo Software Inc.")
+        with mock.patch.object(trust, "_installed_signer", return_value=trust._Unconfirmed("")):
+            self.assertEqual(trust.evaluate(FakeSettings(publisher_policy="block"), app_pub, "Valid", "Mallory Ltd").action, "block")
+            self.assertEqual(trust.evaluate(FakeSettings(publisher_policy="block"), app_pub, "NotSigned", "").action, "block")
 
 
 class UnsignedTest(TrustTestCase):
@@ -526,6 +541,12 @@ class InstalledSignerTest(TrustTestCase):
         app = make_app(install_location=str(self.dir))
         signer, seen = self.lookup({"Demo App.exe": ("Valid", "Demo Software Inc")}, app)
         self.assertEqual((signer, seen), ("Demo Software Inc", ["Demo App.exe"]))
+
+    def test_short_or_punctuation_app_names_do_not_match_unrelated_exes(self):
+        self.touch("anything.exe")
+        for short_name in ("X", "7z", "++", "R!"):
+            with self.subTest(name=short_name):
+                self.assertEqual(trust._named_exe(str(self.dir), short_name), "")
 
     def test_icon_comes_first_then_the_uninstaller_and_the_first_valid_signature_wins(self):
         icon, uninstall = self.touch("demo-main.exe"), self.touch("remove.exe")

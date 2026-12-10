@@ -28,7 +28,11 @@ MAX_ROWS = 300              # asked of winget. It lists matches in id order, not
 NO_MATCH = 0x8A150014       # NO_APPLICATIONS_FOUND, what `winget search` exits with when nothing matches
 _ELLIPSIS = "…"
 _VALID_ID = re.compile(r"\S+\.\S+|\S+…")   # Publisher.Package, or one cut short
-_LOCALE_SUFFIX = re.compile(r"\s\([a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*\)$")   # "Mozilla Firefox (de)"
+_NOT_LOCALES = (
+    "cli|dev|pro|lts|esr|gui|tui|sdk|jdk|jre|ide|app|web|api|bin|src|doc|oss|edu|ent|std|"
+    "arm|win|mac|msi|exe|zip|pkg|pre|net|sql|ssh|vpn|old|new|all"
+)
+_LOCALE_SUFFIX = re.compile(rf"\s\((?!(?:{_NOT_LOCALES})(?:\)|-))[a-z]{{2,3}}(?:-[A-Za-z0-9]{{2,8}})*\)$")   # "Mozilla Firefox (de)"
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,8 @@ def _clean(query: str) -> str:
 
 def _run(args: list[str], cancel=None) -> tuple[int, list[str]]:
     """`winget <args>` with the non-interactive flags; returns (exit code, output lines). A set `cancel` ends it."""
+    if cancel is not None and cancel.is_set:
+        raise Cancelled("Cancelled.")
     if not winget.available():
         raise SearchError(NO_WINGET)
     try:

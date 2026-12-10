@@ -6,6 +6,7 @@ codes (learn.microsoft.com/windows/win32/debug/system-error-codes), Inno Setup e
 Codes that are not listed are reported as a plain failure with the code."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from .i18n import N_
@@ -152,6 +153,14 @@ def classify(code: int, kind: str) -> Outcome:
     return Outcome("failed", "Installer exited with code {code}", {"code": _shown(raw)})
 
 
+# Benign progress lines winget prints before an installer crashes or exits silently; they do not explain the error.
+_WINGET_STATUS_LINE = re.compile(
+    r"^(?:starting package install|successfully verified|downloading\b|found\s|installing\b|"
+    r"verifying\b|processing\b|extracting\b|loading\b|opening\b|waiting\b)",
+    re.I,
+)
+
+
 def classify_winget(code: int, last_line: str) -> Outcome:
     """winget's exit code (unsigned 32-bit) plus the last line it printed."""
     raw = code & 0xFFFFFFFF
@@ -161,6 +170,13 @@ def classify_winget(code: int, last_line: str) -> Outcome:
         return Outcome("restart")
     if raw in _WINGET:
         return _outcome(_WINGET[raw], raw)
-    if last_line:
-        return Outcome("failed", "{error}", {"error": last_line})
-    return Outcome("failed", "winget exited with {code}", {"code": f"0x{raw:08X}"})
+    # winget sometimes passes through raw Win32/MSI exit codes or HRESULT_FROM_WIN32(code).
+    number = raw & 0xFFFF if raw >> 16 == 0x8007 else raw
+    if number in _RESTART:
+        return Outcome("restart")
+    if number in _WINDOWS:
+        return _outcome(_WINDOWS[number], raw)
+    line = (last_line or "").strip()
+    if line and not _WINGET_STATUS_LINE.match(line):
+        return Outcome("failed", "{error}", {"error": line})
+    return Outcome("failed", "winget exited with {code}", {"code": _shown(raw) if raw <= 0xFFFF else f"0x{raw:08X}"})

@@ -244,6 +244,16 @@ class RestartTest(unittest.TestCase):
         v = judge([OLD], Outcome("restart"), flags={})
         self.assertEqual((v.kind, v.ok), ("restart", True))
 
+    def test_pending_file_rename_does_not_promote_unknown_to_restart(self):
+        # Store/winget-only row or disappeared registry entry: PendingFileRenameOperations must not turn unknown into restart.
+        v = judge([], Outcome("ok"), flags={"file operations": 5})
+        self.assertEqual((v.kind, v.version, v.ok), ("unknown", "2.0", True))
+        store = entry("WINGET\\Demo.Demo", "1.0")
+        with mock.patch.object(verify, "read_installed_apps", side_effect=AssertionError("read")), \
+             mock.patch.object(verify, "_pending_flags", lambda: {"file operations": 5}):
+            v = verify.check(store, Snapshot(), OK, "2.0")
+        self.assertEqual((v.kind, v.version, v.ok), ("unknown", "2.0", True))
+
 
 class UnknownTest(unittest.TestCase):
     def test_store_or_winget_only_rows_trust_the_expected_version(self):
@@ -316,6 +326,18 @@ class RollbackTest(unittest.TestCase):
     def test_the_version_not_changing_is_not_a_rollback(self):
         v = self.verdict("2.0", downgrade_to="1.5")
         self.assertEqual((v.kind, v.ok), ("unchanged", False))
+
+    def test_msi_rollback_with_new_registry_key_counts_as_installed(self):
+        before_app = entry(r"HKLM64\{NEW-MSI}", "2.0")
+        after_app = entry(r"HKLM64\{OLD-MSI}", "1.5")
+        before = Snapshot(entries=[before_app])
+        with FakePC([after_app]):
+            v = verify.check(before_app, before, Outcome("ok"), "1.5", downgrade_to="1.5")
+        self.assertEqual((v.kind, v.version, v.ok), ("installed", "1.5", True))
+        # When both the old 2.0 key and rolled-back 1.5 key remain listed, report side_by_side.
+        with FakePC([before_app, after_app]):
+            v2 = verify.check(before_app, before, Outcome("ok"), "1.5", downgrade_to="1.5")
+        self.assertEqual((v2.kind, v2.version, v2.ok), ("side_by_side", "1.5", True))
 
 
 if __name__ == "__main__":

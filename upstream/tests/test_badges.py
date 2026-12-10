@@ -104,6 +104,8 @@ class NotesTest(QuietCase):
         ("- [x] Security fix", [], True),
         ("- [ ] Docs\n- [x] Security fix", [], True),
         ("Fixed a vulnerability. Fix vulnerability scanner false positives.", [], True),
+        ("Fix bug where token was not validated (CVE-2024-1234).", ["CVE-2024-1234"], False),
+        ("Certificate was not checked on redirect (GHSA-j8r2-6x86-q33q).", ["GHSA-j8r2-6x86-q33q"], False),
     ]
     NOTHING = [
         "No security fixes in this release.",
@@ -262,7 +264,8 @@ class ProductTest(QuietCase):
         ("Microsoft .NET Core Runtime - 3.1.32 (x64)", None, "dotnet"),
         ("Microsoft .NET Host - 8.0.4 (x64)", None, "dotnet"), ("x", "Microsoft.DotNet.SDK.8", "dotnet"),
         ("x", "Microsoft.DotNet.DesktopRuntime.8", "dotnet"), ("x", "Microsoft.DotNet.AspNetCore.8", "dotnet"),
-        ("PowerShell 7-x64", None, "powershell"), ("PowerShell", "Microsoft.PowerShell", "powershell"),
+        ("PowerShell 7-x64", None, "powershell"), ("PowerShell 7.4.6-x64", None, "powershell"),
+        ("PowerShell", "Microsoft.PowerShell", "powershell"),
         ("Eclipse Temurin JDK with Hotspot 17.0.9+9 (x64)", None, "eclipse-temurin"),
         ("Eclipse Temurin JRE with Hotspot 21.0.2+13 (x64)", None, "eclipse-temurin"),
         ("x", "EclipseAdoptium.Temurin.17.JDK", "eclipse-temurin"),
@@ -281,6 +284,7 @@ class ProductTest(QuietCase):
         ("Google Chrome", None, "chrome"), ("x", "Google.Chrome", "chrome"),
         ("Notepad++ (64-bit x64)", None, "notepad-plus-plus"), ("x", "Notepad++.Notepad++", "notepad-plus-plus"),
         ("LibreOffice 24.8.2.1", None, "libreoffice"), ("Oracle VM VirtualBox 7.0.14", None, "virtualbox"),
+        ("Oracle VirtualBox 7.1.4", None, "virtualbox"),
         ("Wireshark 4.2.3 x64", None, "wireshark"),
     ]
     UNMAPPED = [
@@ -292,7 +296,8 @@ class ProductTest(QuietCase):
         ("x", "Microsoft.DotNet.SDK.Preview"), ("x", "Microsoft.DotNet.Framework.DeveloperPack_4"),
         ("PowerShell 7-preview-x64", None), ("x", "Microsoft.PowerShell.Preview"), ("Windows PowerShell ISE", None),
         ("MySQL Workbench 8.0 CE", None), ("MySQL Connector/NET 8.0.36", None), ("MySQL Shell", None),
-        ("MongoDB Compass", None), ("MongoDB Shell", None), ("x", "MongoDB.Compass.Full"),
+        ("MongoDB Compass", None), ("MongoDB 1.43.0 Compass", None), ("MongoDB 7.0 Compass (64-bit)", None),
+        ("MongoDB Shell", None), ("x", "MongoDB.Compass.Full"),
         ("PostgreSQL ODBC Driver", None), ("pgAdmin 4", None),
         ("Mozilla Maintenance Service", None), ("Firefox Developer Edition", None), ("x", "Mozilla.Firefox.Nightly"),
         ("x", "Mozilla.Firefox.Beta"), ("x", "Mozilla.Firefox.DeveloperEdition"),

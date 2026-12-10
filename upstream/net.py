@@ -7,11 +7,13 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import http.client
+import inspect
 import ipaddress
 import json
 import logging
 import os
 import re
+import shutil
 import ssl
 import threading
 import time
@@ -19,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from ctypes import wintypes
 from pathlib import Path
 
 from .config import DOWNLOAD_DIR
@@ -31,12 +34,30 @@ USER_AGENT = "Upstream-Updater/1.0"
 CHUNK = 256 * 1024
 RETRY_DELAYS = (1.0, 3.0, 6.0)      # seconds to wait before retry 1, 2 and 3 of a transient failure
 MIN_PROGRESS = 64 * 1024            # an attempt that got this far does not count towards the retry limit
+MAX_RESTARTS = 2                    # cap partial-file restarts so a stuck file or server never loops forever
 STALE_PART_SECONDS = 7 * 24 * 3600
+STALE_ORPHAN_SECONDS = 24 * 3600    # orphaned completed installers and staging folders older than 1 day
+MIN_FREE_UNKNOWN = 500 * 1024 * 1024
+MIN_FREE_BUFFER = 200 * 1024 * 1024
 LOW_BATTERY_PERCENT = 30
 YES_MEMORY_SECONDS = 300            # an "Update all" answer of yes lasts while the batch keeps going
 NO_MEMORY_SECONDS = 30              # a no only has to outlast the cancelling of the rest of the batch
+_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_ELEVATED_PREFIX = "elevated-"
 
 _settings = None
+
+
+class DiskFullError(InstallError):
+    """Not enough free disk space; no other source has more room."""
+
+
+class HashMismatchError(InstallError):
+    """Downloaded file failed SHA-256 verification; never fall back to another source."""
 
 
 def configure(settings) -> None:
@@ -58,9 +79,23 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.hostname or ''}"
 
 
+def _origin_tuple(url: str) -> tuple[str, str, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return scheme, host, port
+
+
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
     """Refuses a redirect from https to http, and any redirect to something other than http or
-    https (urllib would follow ftp), so a secure download cannot be pushed onto an open channel."""
+    https (urllib would follow ftp), so a secure download cannot be pushed onto an open channel.
+    Strips Authorization and Cookie headers whenever a redirect crosses scheme, host, or port."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         old, new = (urllib.parse.urlsplit(u).scheme.lower() for u in (req.full_url, newurl))
@@ -69,8 +104,13 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
             log.warning("Refused a redirect from %s to %s", _origin(req.full_url), _origin(newurl))
             raise RedirectRefused(f"refused a redirect from {old} to {new or 'an unknown scheme'}")
         follow = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if follow is not None and req.get_method() == "HEAD":
-            follow.method = "HEAD"      # urllib forgets the method on a redirect, and a size lookup must not start a download
+        if follow is not None:
+            if req.get_method() == "HEAD":
+                follow.method = "HEAD"      # urllib forgets the method on a redirect, and a size lookup must not start a download
+            if _origin_tuple(req.full_url) != _origin_tuple(newurl):
+                for store in (follow.headers, follow.unredirected_hdrs):
+                    for key in [k for k in store if k.lower() in ("authorization", "cookie")]:
+                        del store[key]
         return follow
 
 
@@ -86,14 +126,20 @@ def _is_loopback(host: str | None) -> bool:
 
 
 def is_secure(url: str) -> bool:
-    """https, or a loopback address that never leaves the PC."""
+    """https, or a loopback http address that never leaves the PC."""
     parts = urllib.parse.urlsplit(url)
-    return parts.scheme.lower() == "https" or _is_loopback(parts.hostname)
+    scheme = parts.scheme.lower()
+    return scheme == "https" or (scheme == "http" and _is_loopback(parts.hostname))
 
 
 def _require_secure(url: str, expected_sha256: str | None) -> None:
-    """Anything not on https can be swapped by whoever sits on the path, so it is only acceptable
-    when a published SHA-256 vouches for the file. Loopback never leaves the PC and is exempt."""
+    """Only http and https are allowed; anything not on https can be swapped by whoever sits on the
+    path, so plain http is only acceptable when a published SHA-256 vouches for the file. Loopback
+    http never leaves the PC and is exempt."""
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        log.warning("Refused to download from %s: unsupported scheme %r", _origin(url), scheme)
+        raise InstallError("Refused: this download isn't served over HTTPS and has no published checksum.")
     if expected_sha256 or is_secure(url):
         return
     log.warning("Refused to download from %s: not https and no published checksum", _origin(url))
@@ -131,14 +177,58 @@ def _proxy_address(url: str) -> str:
 
 
 def _build_opener(mode: str, url: str) -> urllib.request.OpenerDirector:
-    redirects = _SafeRedirect()     # replaces urllib's own redirect handler in every opener
+    """Build an OpenerDirector that only speaks HTTP/HTTPS (no FileHandler, FTPHandler, or DataHandler)."""
     if mode == "none":
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}), redirects)
-    if mode == "custom":
+        proxy_handler = urllib.request.ProxyHandler({})
+    elif mode == "custom":
         proxy = _proxy_address(url)
-        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                                           redirects)
-    return urllib.request.build_opener(redirects)    # system: environment variables, then the Windows registry
+        proxy_handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    else:
+        proxy_handler = urllib.request.ProxyHandler()  # system: environment variables, then the Windows registry
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        proxy_handler,
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _SafeRedirect(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def _active_local_proxy(url: str) -> str:
+    """If the active proxy for `url` points to a loopback address (local VPN/proxy), return 'host:port'."""
+    mode, raw = _proxy_setting()
+    if mode == "none":
+        return ""
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if mode == "custom":
+        try:
+            proxy_url = _proxy_address(raw)
+        except InstallError:
+            return ""
+    else:
+        proxies = urllib.request.getproxies()
+        proxy_url = proxies.get(scheme) or proxies.get("http") or ""
+        if not proxy_url:
+            return ""
+        target_host = urllib.parse.urlsplit(url).hostname or ""
+        if target_host and urllib.request.proxy_bypass(target_host):
+            return ""
+        if "://" not in proxy_url:
+            proxy_url = "http://" + proxy_url
+    try:
+        parts = urllib.parse.urlsplit(proxy_url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return ""
+    if not _is_loopback(host):
+        return ""
+    return f"{host}:{port}" if port else (host or "")
 
 
 def _opener() -> urllib.request.OpenerDirector:
@@ -306,10 +396,10 @@ PREFLIGHT_REFUSALS = frozenset({REFUSED_METERED, REFUSED_BATTERY, REFUSED_BATTER
 
 def _gate(ctx, kind: str, policy: str, question: str, detail: str, yes: str, refusal: str, values: dict) -> None:
     """Skip refuses outright; ask asks (once per "Update all" batch). A refusal raises Cancelled.
-    An unattended job (ctx.auto) is never asked, so its automatic "No" says nothing about what the user would
-    answer and is not remembered: it would silently refuse the user's own next "Update all"."""
+    An unattended job (ctx.auto) is never asked, never uses a cached batch answer, and its automatic "No" is
+    not remembered: it would silently refuse the user's own next "Update all"."""
     if policy == "ask":
-        answer = _remembered(kind) if ctx.bulk else None
+        answer = _remembered(kind) if ctx.bulk and not ctx.auto else None
         if answer is None:
             answer = ctx.ask(question, detail=detail, yes=yes, no=N_("Not now"), **values)
             if ctx.bulk and not ctx.auto:
@@ -355,14 +445,117 @@ class _Restart(Exception):
     """The kept partial file cannot be trusted: throw it away and download from byte 0."""
 
 
+class _SecurityAttributes(ctypes.Structure):
+    _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL)]
+
+
+def _is_elevated() -> bool:
+    """True when Upstream is running with an administrator token."""
+    try:
+        from . import elevation
+        return elevation.is_elevated()
+    except Exception:
+        return False
+
+
+def _create_admin_dir(path: Path) -> None:
+    """Create `path` with a protected DACL granting full access only to SYSTEM and Administrators."""
+    if os.name == "nt":
+        try:
+            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG),
+            ]
+            advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+            kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_SecurityAttributes)]
+            kernel32.CreateDirectoryW.restype = wintypes.BOOL
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            kernel32.LocalFree.restype = ctypes.c_void_p
+            sd = ctypes.c_void_p()
+            # Protected DACL: SYSTEM + Builtin Administrators full control only; non-admins cannot tamper.
+            sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+            if advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+                try:
+                    sa = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), sd.value, False)
+                    if kernel32.CreateDirectoryW(str(path), ctypes.byref(sa)):
+                        return
+                finally:
+                    kernel32.LocalFree(sd)
+        except Exception:
+            log.debug("Could not apply admin-only DACL to %s; falling back to mkdir", path, exc_info=True)
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def _download_folder() -> Path:
+    """When elevated, isolate each download in a randomized admin-only subfolder under DOWNLOAD_DIR
+    so unprivileged processes cannot swap the file between verification and execution."""
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    if _is_elevated():
+        folder = DOWNLOAD_DIR / f"{_ELEVATED_PREFIX}{uuid.uuid4().hex[:12]}"
+        _create_admin_dir(folder)
+        return folder
+    return DOWNLOAD_DIR
+
+
 def _safe_name(name: str) -> str:
-    return re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip(". ") or "installer.exe"
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip(". ")
+    if not cleaned:
+        return "installer.exe"
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _RESERVED_NAMES:
+        cleaned = "_" + cleaned
+    return cleaned
 
 
 def _name_from(resp) -> str:
     disposition = resp.headers.get("Content-Disposition") or ""
-    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)', disposition)
-    return m.group(1) if m else resp.url.rsplit("/", 1)[-1].split("?", 1)[0]
+    m = re.search(r'filename\*=(?:UTF-8\'\')?"?([^";]+)', disposition, re.I)
+    if not m:
+        m = re.search(r'filename="?([^";]+)', disposition, re.I)
+    if m:
+        raw = m.group(1).strip().strip('"')
+    else:
+        raw = urllib.parse.urlsplit(resp.url).path.rsplit("/", 1)[-1]
+    return urllib.parse.unquote(raw)
+
+
+def format_bytes(size: int | float) -> str:
+    """Compact human-readable byte count for progress updates (e.g. '12.4 MB')."""
+    value = max(0.0, float(size))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024.0 or unit == "GB":
+            return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} GB"
+
+
+def format_speed(bps: float) -> str:
+    """Compact human-readable transfer rate (e.g. '3.2 MB/s')."""
+    return f"{format_bytes(bps)}/s"
+
+
+def _make_progress_reporter(on_progress):
+    """Wrap `on_progress` so callers accepting `(done, total, *, speed_bps=...)` receive smoothed
+    speed while legacy 2-argument `(done, total)` callbacks remain 100% compatible."""
+    accepts_speed = False
+    try:
+        sig = inspect.signature(on_progress)
+        for name, param in sig.parameters.items():
+            if name == "speed_bps" or param.kind == inspect.Parameter.VAR_KEYWORD:
+                accepts_speed = True
+                break
+    except (TypeError, ValueError):
+        pass
+
+    def report(done: int, total: int, speed_bps: float = 0.0) -> None:
+        if accepts_speed:
+            on_progress(done, total, speed_bps=speed_bps)
+        else:
+            on_progress(done, total)
+
+    return report
 
 
 def _int(value) -> int:
@@ -380,10 +573,11 @@ def _range_start(header: str | None) -> int:
     return int(m.group(1)) if m else -1
 
 
-def _part_paths(url: str) -> tuple[Path, Path]:
+def _part_paths(url: str, folder: Path | None = None) -> tuple[Path, Path]:
     """The partial file and its sidecar, named after the URL so a retry finds them again before
     the server has said what the file is called."""
-    part = DOWNLOAD_DIR / (hashlib.sha256(url.encode("utf-8")).hexdigest()[:16] + ".part")
+    base = folder or DOWNLOAD_DIR
+    part = base / (hashlib.sha256(url.encode("utf-8")).hexdigest()[:16] + ".part")
     return part, part.with_name(part.name + ".json")
 
 
@@ -415,25 +609,57 @@ def _size(path: Path) -> int:
         return 0
 
 
-def _discard(part: Path, meta_path: Path) -> None:
+def _discard(part: Path, meta_path: Path) -> bool:
+    """Remove the partial file and its sidecar. Returns True when neither remains on disk."""
+    ok = True
     for path in (part, meta_path):
         try:
             path.unlink(missing_ok=True)
         except OSError as e:
             log.warning("Could not remove %s: %s", path.name, e)
+            if path.exists():
+                ok = False
+    return ok
 
 
 def _purge_stale() -> None:
-    """Interrupted downloads nobody resumed within a week."""
-    cutoff = time.time() - STALE_PART_SECONDS
-    for pattern in ("*.part", "*.part.json"):
-        for path in DOWNLOAD_DIR.glob(pattern):
-            try:
-                if path.stat().st_mtime < cutoff:
-                    path.unlink()
-                    log.info("Removed stale partial download %s", path.name)
-            except OSError:
-                pass
+    """Remove interrupted partials older than a week and orphaned completed installers (or elevated
+    staging folders) left behind for more than a day."""
+    now = time.time()
+    part_cutoff = now - STALE_PART_SECONDS
+    orphan_cutoff = now - STALE_ORPHAN_SECONDS
+    try:
+        entries = list(DOWNLOAD_DIR.iterdir())
+    except OSError:
+        return
+    for path in entries:
+        try:
+            mtime = path.stat().st_mtime
+            if path.is_dir():
+                if path.name.startswith(_ELEVATED_PREFIX) and mtime < orphan_cutoff:
+                    shutil.rmtree(path, ignore_errors=True)
+                    log.info("Removed stale staging folder %s", path.name)
+                continue
+            is_part = path.name.endswith((".part", ".part.json"))
+            cutoff = part_cutoff if is_part else orphan_cutoff
+            if mtime < cutoff:
+                path.unlink()
+                log.info("Removed stale %s %s", "partial download" if is_part else "orphaned installer", path.name)
+        except OSError:
+            pass
+
+
+def _check_disk_space(expected_bytes: int = 0, folder: Path | None = None) -> None:
+    """Fail fast when the download drive does not have enough room for the installer."""
+    target = folder or DOWNLOAD_DIR
+    try:
+        free = shutil.disk_usage(target).free
+    except OSError:
+        return
+    needed = max(int(expected_bytes * 1.2), expected_bytes + MIN_FREE_BUFFER) if expected_bytes > 0 else MIN_FREE_UNKNOWN
+    if free < needed:
+        log.warning("Not enough free disk space in %s: %d bytes free, need %d", target, free, needed)
+        raise DiskFullError(N_("Not enough free disk space to download this update."))
 
 
 def _save_error(e: OSError) -> InstallError:
@@ -462,8 +688,8 @@ def _complete(part: Path, meta_path: Path, name: str, digest, expected_sha256: s
         _discard(part, meta_path)
         if resumed:
             raise _Restart()        # the kept prefix may be the bad part: try once more from the start
-        raise InstallError("The download's SHA-256 doesn't match the hash GitHub published; nothing was installed.")
-    dest = DOWNLOAD_DIR / name
+        raise HashMismatchError("The download's SHA-256 doesn't match the hash GitHub published; nothing was installed.")
+    dest = part.parent / name
     try:
         os.replace(part, dest)
     except OSError as e:
@@ -472,7 +698,10 @@ def _complete(part: Path, meta_path: Path, name: str, digest, expected_sha256: s
     return dest
 
 
-def _attempt(url: str, file_name: str | None, part: Path, meta_path: Path, on_progress,
+_BLOCKED_MSG = N_("Download was blocked by the server (possible region block). Try turning on a VPN and retrying.")
+
+
+def _attempt(url: str, file_name: str | None, part: Path, meta_path: Path, report,
              expected_sha256: str | None, cancel) -> Path:
     """One connection: continue the kept partial file when the server can, else start over."""
     meta = _read_meta(meta_path, url) if part.exists() else {}
@@ -502,12 +731,21 @@ def _attempt(url: str, file_name: str | None, part: Path, meta_path: Path, on_pr
         raise
     with resp:
         _require_secure(resp.geturl(), expected_sha256)      # the address after any redirects
+        content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if resp.status in (200, 206) and content_type == "text/html":
+            log.warning("Refused HTML response when downloading installer from %s", _origin(resp.geturl()))
+            raise InstallError(_BLOCKED_MSG)
         if resp.status == 206 and offset:
             size = _range_total(resp.headers.get("Content-Range"))
             etag = resp.headers.get("ETag") or ""
+            saved_etag = meta.get("etag") or ""
+            last_mod = resp.headers.get("Last-Modified") or ""
+            saved_lm = meta.get("last_modified") or ""
+            has_strong_etag = bool(saved_etag and not saved_etag.startswith("W/"))
             if (_range_start(resp.headers.get("Content-Range")) != offset
                     or (size and meta.get("size") and size != meta["size"])
-                    or (etag and meta.get("etag") and etag != meta["etag"])):
+                    or (etag and saved_etag and etag != saved_etag)
+                    or (not has_strong_etag and last_mod and saved_lm and last_mod != saved_lm)):
                 raise _Restart()
             length = _int(resp.headers.get("Content-Length"))
             total = size or (offset + length if length else 0)
@@ -520,6 +758,8 @@ def _attempt(url: str, file_name: str | None, part: Path, meta_path: Path, on_pr
                     "last_modified": resp.headers.get("Last-Modified") or "", "size": total}
         else:
             raise InstallError("The server refused the download (HTTP {code}).", code=resp.status)
+        if total > offset:
+            _check_disk_space(total - offset, part.parent)
         digest = hashlib.sha256() if expected_sha256 else None
         if offset and digest is not None:
             _hash_prefix(digest, part, offset, cancel)
@@ -531,7 +771,10 @@ def _attempt(url: str, file_name: str | None, part: Path, meta_path: Path, on_pr
             if not offset:
                 _write_meta(meta_path, meta)
             done = offset
-            on_progress(done, total)
+            speed_bps = 0.0
+            last_tick = time.monotonic()
+            window_bytes = 0
+            report(done, total, 0.0)
             while True:
                 chunk = resp.read(CHUNK)
                 if not chunk:
@@ -543,12 +786,25 @@ def _attempt(url: str, file_name: str | None, part: Path, meta_path: Path, on_pr
                 if digest is not None:
                     digest.update(chunk)
                 done += len(chunk)
-                on_progress(done, total)
+                window_bytes += len(chunk)
+                now = time.monotonic()
+                dt = now - last_tick
+                if dt >= 0.05:
+                    instant = window_bytes / dt
+                    speed_bps = instant if speed_bps == 0.0 else (0.3 * instant + 0.7 * speed_bps)
+                    last_tick = now
+                    window_bytes = 0
+                report(done, total, speed_bps)
                 if cancel is not None:
                     cancel.check()
     if total and done != total:
         raise ConnectionError(N_("The connection closed before the whole file arrived"))
     return _complete(part, meta_path, name, digest, expected_sha256, offset > 0)
+
+
+def _is_connection_refused(e: Exception) -> bool:
+    reason = e.reason if isinstance(e, urllib.error.URLError) else e
+    return isinstance(reason, ConnectionRefusedError) or getattr(reason, "winerror", None) == 10061
 
 
 def _is_transient(e: Exception) -> bool:
@@ -573,7 +829,7 @@ def _pause(seconds: float, cancel) -> None:
 
 
 def download(url: str, file_name: str | None, on_progress, expected_sha256: str | None = None,
-             cancel=None) -> Path:
+             cancel=None, *, expected_size: int = 0) -> Path:
     """Download to the downloads folder and return the file. `cancel` is a context.CancelToken.
 
     The partial file stays on disk, with a sidecar holding the URL, validators and expected size,
@@ -583,28 +839,44 @@ def download(url: str, file_name: str | None, on_progress, expected_sha256: str 
     A URL that is not https (before or after redirects) is refused unless `expected_sha256` is
     given; redirects from https to http are never followed."""
     _require_secure(url, expected_sha256)
-    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    folder = _download_folder()
     _purge_stale()
-    part, meta_path = _part_paths(url)
+    _check_disk_space(expected_size, folder)
+    part, meta_path = _part_paths(url, folder)
+    report = _make_progress_reporter(on_progress)
     failures = 0
+    restarts = 0
     while True:
         if cancel is not None:
             cancel.check()
         kept = _size(part)
         try:
-            return _attempt(url, file_name, part, meta_path, on_progress, expected_sha256, cancel)
+            return _attempt(url, file_name, part, meta_path, report, expected_sha256, cancel)
         except _Restart:
             log.info("Discarding the partial download of %s and starting over", url)
-            _discard(part, meta_path)
+            removed = _discard(part, meta_path)
+            restarts += 1
+            if not removed or restarts > MAX_RESTARTS:
+                raise InstallError(N_("Couldn't restart the download after a partial file mismatch.")) from None
         except RedirectRefused:
             raise InstallError("Refused: the server redirected the download to a less secure address.") from None
         except (OSError, http.client.HTTPException) as e:
             if isinstance(e, urllib.error.HTTPError):
                 e.close()
+                if e.code in (403, 451):
+                    raise InstallError(_BLOCKED_MSG) from None
                 if not _is_transient(e):
                     raise InstallError("The server refused the download (HTTP {code}).", code=e.code) from None
-            elif not _is_transient(e):
-                raise
+            else:
+                if _is_connection_refused(e):
+                    proxy = _active_local_proxy(url)
+                    if proxy:
+                        raise InstallError(
+                            N_("The local proxy ({proxy}) isn't running — check your VPN or proxy settings."),
+                            proxy=proxy,
+                        ) from None
+                if not _is_transient(e):
+                    raise
             if _size(part) - kept >= MIN_PROGRESS:
                 failures = 0
             if failures >= len(RETRY_DELAYS):

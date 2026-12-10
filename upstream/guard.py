@@ -182,10 +182,15 @@ def normalize(path: str) -> str:
     """Absolute, lower-case, long-name form without a trailing separator
     (a drive root keeps its backslash). The form every comparison uses."""
     p = os.path.expandvars(str(path).strip().strip('"'))
-    if p.startswith("\\\\?\\UNC\\"):
+    low = p.lower()
+    if low.startswith("\\\\?\\unc\\"):
         p = "\\\\" + p[8:]
-    elif p.startswith("\\\\?\\"):
-        p = p[4:]
+    elif low.startswith("\\\\?\\"):
+        tail = p[4:]
+        if re.match(r"^[A-Za-z]:[\\/]", tail):
+            p = tail
+        else:
+            return os.path.normcase(p).rstrip("\\")
     p = os.path.normcase(_long_name(os.path.abspath(p)))
     return p.rstrip("\\") if len(p) > 3 else p
 
@@ -268,7 +273,10 @@ class _State:
         where = locations()
         add(where.get("local_programs", ""), R_CONTAINER)
         if where.get("local"):
-            add(os.path.join(where["local"], "VirtualStore"), R_CONTAINER)
+            virtual_store = os.path.join(where["local"], "VirtualStore")
+            add(virtual_store, R_CONTAINER)
+            for sub in ("Program Files", "Program Files (x86)", "ProgramData"):
+                add(os.path.join(virtual_store, sub), R_CONTAINER)
         if where.get("profile"):
             add(os.path.join(where["profile"], "AppData"), R_CONTAINER)
         for name in _PROFILE_FOLDERS:

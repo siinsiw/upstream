@@ -53,8 +53,10 @@ class FakeCache:
         value = self.store.get((section, key))
         return copy.deepcopy(value) if value is not None else None
 
-    def put(self, section, key, value):
-        self.store[(section, key)] = dict(value, ts=time.time())
+    def put(self, section, key, value, *, preserve_ts=False):
+        old = self.store.get((section, key))
+        ts = old["ts"] if preserve_ts and isinstance(old, dict) and "ts" in old else time.time()
+        self.store[(section, key)] = dict(value, ts=ts)
 
     def save(self):
         pass
@@ -225,8 +227,14 @@ class RollbackTest(unittest.TestCase):
     def test_the_command_lines(self):
         self.assertEqual(winget._update_args("Demo.App", "upgrade", None),
                          ["winget", "upgrade", "--id", "Demo.App", "--exact", "--source", "winget", *self.FLAGS])
+        self.assertEqual(winget._update_args("Demo.App", "upgrade", "3.14.0"),
+                         ["winget", "upgrade", "--id", "Demo.App", "--version", "3.14.0", "--exact", "--source",
+                          "winget", *self.FLAGS])
         self.assertEqual(winget._update_args("Demo.App", "install", None),
                          ["winget", "install", "--id", "Demo.App", "--exact", "--source", "winget", *self.FLAGS])
+        self.assertEqual(winget._update_args("Demo.App", "install", "3.14.0"),
+                         ["winget", "install", "--id", "Demo.App", "--version", "3.14.0", "--exact", "--source",
+                          "winget", *self.FLAGS])
         self.assertEqual(winget._update_args("Demo.App", "rollback", "2.0.1"),
                          ["winget", "install", "--id", "Demo.App", "--version", "2.0.1", "--exact", "--source",
                           "winget", "--force", *self.FLAGS])
@@ -346,9 +354,39 @@ class ScannerPinTest(unittest.TestCase):
         self.assertEqual(status.note, "")
 
     def test_major_winget_update_into_the_next_major_behaves_like_hold(self):
-        _, status = self.resolve({"mode": "major", "version": "3.12.0"}, winget_available="4.0.0", repo=False)
+        with mock.patch.object(pins, "available_versions", return_value=["4.0.0", "3.12.0"]):
+            _, status = self.resolve({"mode": "major", "version": "3.12.0"}, winget_available="4.0.0", repo=False)
         self.assertIsNone(status.update)
         self.assertEqual(status.note, "Staying on version {line}")
+
+    def test_major_winget_only_app_offers_newest_in_line_and_caches_versions(self):
+        sc = self.scanner({"mode": "major", "version": "3.12.0"}, releases=[])
+        sc.settings.overrides = {}
+        sc._gh.discover = lambda *a, **k: None
+        status = AppStatus(make_app(version="3.12.0"), winget_id="Demo.App", winget_available="4.0.0")
+        with mock.patch.object(pins, "available_versions",
+                               return_value=["4.0.0", "3.15.0-beta.1", "3.14.0", "3.13.0", "3.12.0"]) as avail:
+            sc.resolve(status, False)
+            self.assertIsNotNone(status.update)
+            self.assertEqual((status.update.source, status.update.version, status.update.winget_mode,
+                              status.update.winget_pinned), ("winget", "3.14.0", "upgrade", True))
+            self.assertEqual(status.note, "Staying on version {line}")
+            # Second resolve reuses the cached winget versions list.
+            sc.resolve(status, False)
+            self.assertEqual(avail.call_count, 1)
+
+    def test_pin_blocks_github_release_even_without_windows_installer(self):
+        only_no_win = [api_release("v4.0.0", ("Demo-4.0.0.tar.gz",))]
+        _, held_status = self.resolve({"mode": "hold", "version": "3.12.0"}, releases=only_no_win)
+        self.assertIsNone(held_status.update)
+        self.assertEqual((held_status.note, held_status.note_args), ("Held at {version}", {"version": "3.12.0"}))
+        _, major_status = self.resolve({"mode": "major", "version": "3.12.0"}, releases=only_no_win)
+        self.assertIsNone(major_status.update)
+        self.assertEqual(major_status.note, "Staying on version {line}")
+        with_line = [api_release("v4.0.0", ("Demo-4.0.0.tar.gz",)), api_release("v3.13.0")]
+        _, offered = self.resolve({"mode": "major", "version": "3.12.0"}, releases=with_line)
+        self.assertIsNotNone(offered.update)
+        self.assertEqual(offered.update.version, "3.13.0")
 
     def test_hold_blocks_every_source(self):
         _, status = self.resolve({"mode": "hold", "version": "3.12.0"}, winget_available="4.0.0")

@@ -81,7 +81,28 @@ class ScrubTest(unittest.TestCase):
         with mock.patch.object(stability, "_user_names", return_value=["alice"]):
             self.assertEqual(stability.scrub(r"D:\home\alice\work and Alice said hi"),
                              r"D:\home\<user>\work and Alice said hi")
+            self.assertEqual(stability.scrub(r"D:\home\alice"), r"D:\home\<user>")
+            self.assertEqual(stability.scrub(r"Failed on 'D:\home\alice'"), r"Failed on 'D:\home\<user>'")
             self.assertEqual(stability.scrub(r"C:\Program Files\Foo\bar.exe"), r"C:\Program Files\Foo\bar.exe")
+
+    def test_user_dir_stops_at_quotes_spaces_and_punctuation(self):
+        cases = [
+            (r"File 'C:\Users\alice' failed", r"File 'C:\Users\<user>' failed"),
+            (r"Path C:\Users\alice failed to open", r"Path C:\Users\<user> failed to open"),
+            (r"(C:\Users\alice), done.", r"(C:\Users\<user>), done."),
+            (r"Home is C:\Users\alice.", r"Home is C:\Users\<user>."),
+        ]
+        for text, expected in cases:
+            self.assertEqual(stability.scrub(text), expected, text)
+
+    def test_proxy_credentials_are_redacted(self):
+        out = stability.scrub("Proxy failed: https://admin:s3cr3t@proxy.corp:8080/api and http://u:p@127.0.0.1:3128")
+        self.assertNotIn("s3cr3t", out)
+        self.assertNotIn("admin:", out)
+        self.assertIn("https://<credentials>@proxy.corp:8080/api", out)
+        self.assertIn("http://<credentials>@127.0.0.1:3128", out)
+        # Normal URLs with @ in path are untouched.
+        self.assertEqual(stability.scrub("https://example.com/@alice/post"), "https://example.com/@alice/post")
 
     def test_access_tokens_are_removed(self):
         token = "ghp_" + "a1B2c3D4e5" * 4
@@ -213,6 +234,23 @@ class ExceptionHandlerTest(TempData):
             stability._on_exception(*self.raised(ValueError("boom")))
         self.assertFalse(stability._reporting, "the guard must reset")
 
+    def test_reporting_guard_is_thread_local(self):
+        seen = []
+        stability._reporting.active = True
+        try:
+            def worker():
+                seen.append(bool(stability._reporting))
+                with self.assertLogs("upstream.stability", "ERROR"):
+                    stability._on_exception(*self.raised(ValueError("from worker")), thread="W1")
+                seen.append(bool(stability._reporting))
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join()
+        finally:
+            stability._reporting.active = False
+        self.assertEqual(seen, [False, False])
+
     def test_real_event_loop_counts_as_running(self):
         """A slot that raises reaches sys.excepthook with the loop running: no report, only the log."""
         seen = []
@@ -298,6 +336,29 @@ class InstallHandlersTest(TempData):
             qDebug("d")
         self.assertEqual(cm.output, ["WARNING:upstream.qt:w", "ERROR:upstream.qt:c"])
 
+    def test_qt_counts_are_bounded_and_keep_deduplicating_without_propagating(self):
+        stability._qt_counts.clear()
+        seen_parent = []
+
+        class ParentUiHandler(logging.Handler):
+            def emit(self, record):
+                seen_parent.append(record.getMessage())
+
+        parent = logging.getLogger("upstream")
+        ui_handler = ParentUiHandler()
+        parent.addHandler(ui_handler)
+        self.addCleanup(parent.removeHandler, ui_handler)
+
+        for i in range(stability._QT_MAX_KEYS + 40):
+            stability._log_qt(logging.WARNING, f"unique message {i}")
+        self.assertLessEqual(len(stability._qt_counts), stability._QT_MAX_KEYS)
+        self.assertFalse(logging.getLogger("upstream.qt").propagate)
+        self.assertEqual(seen_parent, [])
+        with self.assertLogs("upstream.qt", "WARNING") as cm:
+            for _ in range(10):
+                stability._log_qt(logging.WARNING, "fresh repeating warning")
+        self.assertEqual(len(cm.output), stability.QT_REPEATS + 1)
+
 
 class FaultFileTest(TempData):
     def test_non_empty_dump_becomes_a_report_and_empty_ones_go(self):
@@ -343,6 +404,30 @@ class FaultFileTest(TempData):
     def test_missing_folder_is_fine(self):
         stability._adopt_fault_files()
         self.assertEqual(self.reports(), [])
+
+    def test_failed_unlink_does_not_create_duplicate_crash_reports(self):
+        self.crashes.mkdir(parents=True)
+        touch(self.crashes / "fault-555.log", text="fatal crash dump")
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("locked")):
+            stability._adopt_fault_files()
+            stability._adopt_fault_files()
+        self.assertEqual(len(self.reports()), 1)
+
+    def test_fault_file_read_is_capped_at_one_megabyte(self):
+        self.crashes.mkdir(parents=True)
+        big = self.crashes / "fault-666.log"
+        big.write_bytes(b"A" * (stability.MAX_FAULT_BYTES + 100_000) + b"TAIL_MARKER")
+        stability._adopt_fault_files()
+        (name,) = self.reports()
+        text = (self.crashes / name).read_text("utf-8")
+        self.assertNotIn("TAIL_MARKER", text)
+
+    def test_reused_pid_fault_file_from_earlier_run_is_adopted(self):
+        self.crashes.mkdir(parents=True)
+        old_same_pid = touch(self.crashes / f"fault-{os.getpid()}.log", age_days=1, text="older process crashed")
+        stability._adopt_fault_files()
+        self.assertFalse(old_same_pid.exists())
+        self.assertEqual(len(self.reports()), 1)
 
 
 class HousekeepingTest(TempData):
@@ -589,6 +674,12 @@ class WaitForExitTest(unittest.TestCase):
         proc.wait()
         self.assertTrue(stability.wait_for_exit(proc.pid, timeout=5))
 
+    def test_negative_timeout_clamps_to_zero_and_returns_immediately(self):
+        proc = self.sleeper(30)
+        started = time.monotonic()
+        self.assertFalse(stability.wait_for_exit(proc.pid, timeout=-5.0))
+        self.assertLess(time.monotonic() - started, 2.0)
+
 
 class LaunchTest(unittest.TestCase):
     def test_arguments(self):
@@ -596,6 +687,7 @@ class LaunchTest(unittest.TestCase):
         cases = [
             ([], L()),
             (["--minimized"], L(minimized=True)),
+            (["--check-json"], L(check_json=True)),
             (["--elevated", "--wait-pid", "1234"], L(elevated=True, wait_pid=1234)),
             (["--wait-pid=77", "--minimized"], L(minimized=True, wait_pid=77)),
             (["--wait-pid"], L()),
@@ -613,14 +705,84 @@ class LaunchTest(unittest.TestCase):
                                        (app_module.Launch(minimized=True), True, None),
                                        (app_module.Launch(minimized=True), False, "showMinimized")):
             window, settings = mock.Mock(), mock.Mock()
-            settings.get.side_effect = lambda key, default=None, tray=tray: tray if key == "tray_enabled" else default
+            window.background = mock.Mock(has_tray=tray)
+            settings.get.side_effect = lambda key, default=None: False if key == "tray_enabled" else default
             app_module._show_window(window, settings, launch)
             self.assertEqual([c[0] for c in window.method_calls], [expected] if expected else [], (launch, tray))
 
+    def test_clean_settings_handles_unhashable_and_invalid_values(self):
+        import copy
+
+        class MemSettings:
+            def __init__(self, data):
+                self.data = data
+
+            def get(self, key, default=None):
+                return copy.deepcopy(self.data.get(key, default))
+
+            def set(self, key, value):
+                self.data[key] = value
+
+        s = MemSettings({
+            "theme": ["bad"],
+            "language": ["en"],
+            "last_tab": {"a": 1},
+            "publisher_policy": ["ask"],
+            "install_timeout_min": float("nan"),
+            "cleanup_backup_days": True,
+            "check_interval_hours": -5,
+            "hold_new_releases_hours": "24",
+            "overrides": ["not-dict"],
+            "ignored": "not-list",
+            "skipped": 42,
+            "pins": "bad",
+            "auto_update": {},
+        })
+        app_module._clean_settings(s)
+        self.assertEqual(s.data["theme"], "system")
+        self.assertEqual(s.data["language"], "en")
+        self.assertEqual(s.data["last_tab"], "updates")
+        self.assertEqual(s.data["publisher_policy"], "ask")
+        self.assertEqual(s.data["install_timeout_min"], 30)
+        self.assertEqual(s.data["cleanup_backup_days"], 30)
+        self.assertEqual(s.data["check_interval_hours"], 0)
+        self.assertEqual(s.data["hold_new_releases_hours"], 0)
+        self.assertEqual(s.data["overrides"], {})
+        self.assertEqual(s.data["ignored"], [])
+        self.assertEqual(s.data["skipped"], {})
+
+    def test_check_json_prints_summary_and_exits_zero(self):
+        import json as json_mod
+        from upstream.inventory import InstalledApp
+        from upstream.scanner import AppStatus, Update
+
+        status = AppStatus(
+            InstalledApp("HKCU\\Demo", "Demo", "1.0", "Pub", "user", "x64"),
+            repo="owner/demo", winget_id="Owner.Demo",
+            update=Update("github", "2.0", "owner/demo", size=1024, page_url="https://github.com/owner/demo/releases"),
+        )
+        up_to_date = AppStatus(InstalledApp("HKCU\\Clean", "Clean", "3.0", "Pub", "user", "x64"))
+        buf = io.StringIO()
+        with mock.patch.object(app_module, "migrate_legacy"), \
+                mock.patch.object(app_module, "Settings", return_value=mock.MagicMock()), \
+                mock.patch.object(app_module, "_clean_settings"), \
+                mock.patch.object(app_module.net, "configure"), \
+                mock.patch.object(app_module, "Cache"), \
+                mock.patch("upstream.scanner.Scanner") as scanner_cls:
+            scanner_cls.return_value.scan.return_value = [status, up_to_date]
+            code = app_module._run_check_json(out=buf)
+        self.assertEqual(code, 0)
+        doc = json_mod.loads(buf.getvalue())
+        self.assertEqual(doc["checked"], 2)
+        self.assertEqual(doc["updates_count"], 1)
+        self.assertEqual(doc["updates"][0]["name"], "Demo")
+        self.assertEqual(doc["updates"][0]["latest"], "2.0")
+
 
 class CrashReportAtStartTest(TempData):
-    def window(self, visible=True):
-        return mock.Mock(isVisible=mock.Mock(return_value=visible))
+    def window(self, visible=True, minimized=False):
+        return mock.Mock(isVisible=mock.Mock(return_value=visible),
+                         isMinimized=mock.Mock(return_value=minimized))
 
     def test_no_report_no_dialog(self):
         with mock.patch.object(app_module, "CrashReportDialog") as dialog:
@@ -639,12 +801,31 @@ class CrashReportAtStartTest(TempData):
             app_module._show_crash_report(window)
         dialog.assert_not_called()
 
-    def test_hidden_window_keeps_the_report_for_later(self):
+    def test_hidden_or_minimized_window_keeps_the_report_for_later(self):
         path = stability.write_report("h", "boom", pid=9)
         with mock.patch.object(app_module, "CrashReportDialog") as dialog:
             app_module._show_crash_report(self.window(visible=False))
+            app_module._show_crash_report(self.window(visible=True, minimized=True))
         dialog.assert_not_called()
         self.assertEqual(stability.pending_crash_report(), path)
+
+    def test_watcher_shows_pending_report_when_hidden_window_is_later_shown(self):
+        from PySide6.QtWidgets import QWidget
+
+        path = stability.write_report("h", "boom", pid=11)
+        win = QWidget()
+        self.addCleanup(win.deleteLater)
+        app_module._CrashReportWatcher(win)
+        with mock.patch.object(app_module, "CRASH_REPORT_DELAY_MS", 0), \
+                mock.patch.object(app_module, "CrashReportDialog") as dialog:
+            win.show()
+            for _ in range(10):
+                qt_app.processEvents()
+                if dialog.called:
+                    break
+                time.sleep(0.01)
+        dialog.assert_called_once_with(path, win)
+        self.assertIsNone(stability.pending_crash_report())
 
     def test_a_failing_dialog_never_breaks_the_start(self):
         stability.write_report("h", "boom", pid=9)

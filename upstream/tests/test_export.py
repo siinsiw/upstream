@@ -123,10 +123,20 @@ class CsvTests(ExportTestCase):
 
     def test_spreadsheet_formulas_are_defused(self):
         evil = make_status("=HYPERLINK(\"http://x\",\"y\")", publisher="@SUM(1)")
-        rows = self.read_after([evil, make_status("-dash"), make_status("Plain 1.0")])
+        rows = self.read_after([evil, make_status("-dash"), make_status("Plain 1.0"),
+                                make_status("\n=1+1"), make_status("  =CMD('calc')")])
         names = {r[0] for r in rows[1:]}
-        self.assertEqual(names, {"'=HYPERLINK(\"http://x\",\"y\")", "'-dash", "Plain 1.0"})
+        self.assertEqual(names, {"'=HYPERLINK(\"http://x\",\"y\")", "'-dash", "Plain 1.0",
+                                 "'\n=1+1", "'  =CMD('calc')"})
         self.assertIn("'@SUM(1)", [r[2] for r in rows[1:]])
+
+    def test_lone_surrogates_from_registry_do_not_break_export(self):
+        bad = make_status("Odd \udcff Name", publisher="Pub \udc80", winget_id="Odd.\udcffApp")
+        for fmt in ("json", "csv", "winget"):
+            with self.subTest(fmt=fmt):
+                target = self.path(f"surrogate.{fmt}")
+                self.assertEqual(export.export_apps([bad], target, fmt), 1)
+                self.assertIn("?", target.read_text("utf-8-sig"))
 
     def read_after(self, statuses):
         target = self.path("t.csv")
@@ -301,6 +311,17 @@ class AtomicWriteTests(ExportTestCase):
         (tmp, final), = seen
         self.assertEqual(Path(tmp).parent, self.dir)
         self.assertNotEqual(Path(tmp), Path(final))
+        self.assertTrue(Path(tmp).name.startswith(".up-"))
+
+    def test_fdopen_failure_closes_descriptor_and_cleans_temp(self):
+        closed = []
+        real_close = os.close
+        with mock.patch.object(export.os, "fdopen", side_effect=OSError("fdopen failed")), \
+                mock.patch.object(export.os, "close", side_effect=lambda fd: (closed.append(fd), real_close(fd))):
+            with self.assertRaises(OSError):
+                export.export_apps(sample(), self.path("fail.json"), "json")
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(self.leftovers(), [])
 
 
 if __name__ == "__main__":

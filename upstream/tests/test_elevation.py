@@ -187,7 +187,7 @@ class RelaunchTests(ElevationTestCase):
         self.assertEqual(result, 1223)            # the fake shell32 says declined
         (call,) = self.shell.calls
         self.assertEqual(call, {"verb": "runas", "file": r"C:\x\Upstream.exe", "params": "--elevated", "dir": r"C:\x",
-                                "show": 1, "mask": elevation._SEE_MASK_NOASYNC})
+                                "show": 1, "mask": elevation._SEE_MASK_NOASYNC | elevation._SEE_MASK_FLAG_NO_UI})
         self.shell.error = 0
         self.assertEqual(elevation._shell_execute("runas", "a.exe", "", "."), 0)
 
@@ -264,6 +264,9 @@ class NeedsAdminTests(ElevationTestCase):
         self.assertFalse(elevation.needs_admin(make_status(update=None)))
         link_only = Update("site", "2.0", "https://example.invalid/download")
         self.assertFalse(elevation.needs_admin(make_status(update=link_only)))
+        with_fallback = make_status(update=link_only)
+        with_fallback.fallbacks = [Update("winget", "2.0", "Acme.Demo")]
+        self.assertTrue(elevation.needs_admin(with_fallback))
         with_file = Update("site", "2.0", "https://example.invalid/download", download_url="https://example.invalid/a.exe")
         self.assertTrue(elevation.needs_admin(make_status(update=with_file)))
 

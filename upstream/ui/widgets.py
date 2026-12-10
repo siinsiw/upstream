@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 import unicodedata
+from urllib.parse import urlsplit
 
-from PySide6.QtCore import QEvent, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QProgressBar, QPushButton,
@@ -18,7 +20,7 @@ from ..details import format_size
 from ..github import repo_from_urls
 from ..i18n import SOURCE_LABELS, isolate_lines, num, render, tr
 from ..scanner import AppStatus
-from .theme import current, repolish
+from .theme import apply_window_chrome, current, repolish
 
 # Update, Cancel and Retry sit in the same spot of the row. For this long after one replaces another a click on
 # the newcomer is ignored: it is the second half of a double-click aimed at the old control.
@@ -338,6 +340,7 @@ class AppRow(QFrame):
     cancel_clicked = Signal(str)
     menu_action = Signal(str, str)
     selection_changed = Signal(str, bool)     # uid, ticked (only in selectable mode)
+    row_clicked = Signal(str)                 # uid, when the card body is clicked (opens/updates inspector)
 
     def __init__(self, status: AppStatus, skipped: bool, ignored: bool):
         super().__init__()
@@ -573,10 +576,7 @@ class AppRow(QFrame):
             manual = upd.source == "site" and not upd.download_url and not status.fallbacks
             self.button.setText(tr("Open website") if manual else tr("Update"))
             self._show_page(0)
-            tip = [tr("Source: {label} — {origin}", label=tr(SOURCE_LABELS[upd.source]), origin=upd.origin)]
-            if upd.notes:
-                tip.append(isolate_lines(upd.notes[:600]))
-            self.setToolTip("\n\n".join(tip))
+            self.setToolTip(tr("Source: {label} — {origin}", label=tr(SOURCE_LABELS[upd.source]), origin=upd.origin))
         else:
             self.old_ver.set_full_text(app.version or "")
             self.arrow.hide()
@@ -742,9 +742,11 @@ class AppRow(QFrame):
         return found + [self.button, self.cancel_btn, self.more]
 
     def mouseReleaseEvent(self, event):
-        if self._selectable and self._check is not None and event.button() == Qt.LeftButton \
-                and self.rect().contains(event.position().toPoint()):
-            self._check.toggle()
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            if self._selectable and self._check is not None:
+                self._check.toggle()
+            else:
+                self.row_clicked.emit(self.uid)
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
@@ -868,13 +870,27 @@ class AppRow(QFrame):
         self.menu_action.emit(self.uid, "auto")
 
 
-class SourceDialog(QDialog):
-    """Per-app source override: GitHub repo, winget id, or a site rule."""
+class _SourceBus(QObject):
+    tested = Signal(bool, str, object)
 
-    def __init__(self, status: AppStatus, current: dict, parent=None):
+
+def _valid_http_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
+
+
+class SourceDialog(QDialog):
+    """Per-app source override: GitHub repo, winget id, or a site rule, with optional live source test."""
+
+    def __init__(self, status: AppStatus, current: dict, parent=None, *, test_fn=None):
         super().__init__(parent)
+        self.status = status
+        self._test_fn = test_fn
+        self._testing = False
+        self._bus = _SourceBus(self)
+        self._bus.tested.connect(self._on_tested)
         self.setWindowTitle(tr("Update source — {name}", name=status.app.name))
-        self.setMinimumWidth(580)
+        self.setMinimumWidth(600)
         self.result_value: dict | None = None
 
         lay = QVBoxLayout(self)
@@ -918,15 +934,24 @@ class SourceDialog(QDialog):
         save.setObjectName("primary")
         save.setDefault(True)
         save.clicked.connect(self._save)
+        self.test_btn = QPushButton(tr("Test source"))
+        self.test_btn.setCursor(Qt.PointingHandCursor)
+        self.test_btn.clicked.connect(self._run_test)
+        self.test_btn.setVisible(callable(test_fn))
         clear = QPushButton(tr("Clear overrides"))
         clear.clicked.connect(self._clear)
         cancel = QPushButton(tr("Cancel"))
         cancel.clicked.connect(self.reject)
         buttons.addWidget(save)
+        buttons.addWidget(self.test_btn)
         buttons.addWidget(clear)
         buttons.addStretch(1)
         buttons.addWidget(cancel)
         lay.addLayout(buttons)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_window_chrome(self)
 
     @staticmethod
     def _field(value: str, placeholder: str) -> QLineEdit:
@@ -935,29 +960,80 @@ class SourceDialog(QDialog):
         edit.setLayoutDirection(Qt.LeftToRight)
         return edit
 
-    def _fail(self, message: str):
+    def _fail(self, message: str, tone: str = "danger"):
+        self.error.setProperty("tone", tone)
+        repolish(self.error)
         self.error.setText(message)
         self.error.show()
 
-    def _save(self):
+    def _collect(self) -> dict | None:
         value: dict = {}
         gh = self.github.text().strip()
         if gh:
             repo = repo_from_urls([gh]) if "github.com" in gh.lower() else gh
             if not repo or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
-                return self._fail(tr("The GitHub repository must look like owner/repo or a github.com link."))
+                self._fail(tr("The GitHub repository must look like owner/repo or a github.com link."))
+                return None
             value["github"] = repo
         if self.winget.text().strip():
             value["winget"] = self.winget.text().strip()
         url, regex, dl = (self.site_url.text().strip(), self.site_regex.text().strip(), self.site_dl.text().strip())
         if url or regex or dl:
             if not (url and regex):
-                return self._fail(tr("A site rule needs both the page address and the version pattern."))
+                self._fail(tr("A site rule needs both the page address and the version pattern."))
+                return None
+            if not _valid_http_url(url):
+                self._fail(tr("The site page address must start with https:// or http://."))
+                return None
+            if dl:
+                try:
+                    probe = dl.format(version="1.0", version_nodots="10", major="1")
+                except (KeyError, ValueError, IndexError) as e:
+                    self._fail(tr("The download link has an invalid placeholder: {error}", error=e))
+                    return None
+                if not _valid_http_url(probe) and not probe.startswith("/"):
+                    self._fail(tr("The download link must start with https:// or http://."))
+                    return None
             try:
                 re.compile(regex)
             except re.error as e:
-                return self._fail(tr("The version pattern is not a valid regex: {error}", error=e))
+                self._fail(tr("The version pattern is not a valid regex: {error}", error=e))
+                return None
             value["site"] = {"url": url, "version_regex": regex, "download_url": dl}
+        return value
+
+    def _run_test(self):
+        if self._testing or not callable(self._test_fn):
+            return
+        candidate = self._collect()
+        if candidate is None:
+            return
+        self._testing = True
+        self.test_btn.setEnabled(False)
+        self._fail(tr("Testing source…"), "muted")
+        bus, fn, app = self._bus, self._test_fn, self.status.app
+
+        def work():
+            try:
+                ok, template, values = fn(app, candidate)
+            except Exception as e:
+                ok, template, values = False, "{error}", {"error": str(e)}
+            try:
+                bus.tested.emit(ok, template, values)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_tested(self, ok: bool, template: str, values: dict):
+        self._testing = False
+        self.test_btn.setEnabled(True)
+        self._fail(render(template, values), "accent" if ok else "danger")
+
+    def _save(self):
+        value = self._collect()
+        if value is None:
+            return
         self.result_value = value
         self.accept()
 

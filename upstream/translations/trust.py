@@ -40,4 +40,17 @@ FA: dict[str, str] = {
     "publisher. Update it yourself from the list.":
         "به‌صورت خودکار به‌روز نشد: برای برنامهٔ {name} چک‌سام منتشر نشده و امضای فایل با ناشر همیشگی برنامه نمی‌خواند. "
         "خودت از فهرست به‌روزش کن.",
+    "Blocked: Upstream couldn't check the installed copy of {name}'s signature to compare it with {signer}. "
+    "Nothing was installed. You can change this in Settings.":
+        "مسدود شد: برنامهٔ Upstream نتوانست امضای نسخهٔ نصب‌شدهٔ {name} را برای مقایسه با {signer} بررسی کند. "
+        "چیزی نصب نشد. این رفتار را در تنظیمات می‌توانی عوض کنی.",
+    "Upstream couldn't check the installed copy of {name}'s signature, so it can't confirm {signer} is the usual publisher.":
+        "برنامهٔ Upstream نتوانست امضای نسخهٔ نصب‌شدهٔ {name} را بررسی کند، برای همین نمی‌تواند مطمئن شود {signer} "
+        "ناشر همیشگی است.",
+    "Blocked: Upstream couldn't check the installed copy of {name}'s signature, and this file isn't digitally "
+    "signed. Nothing was installed. You can change this in Settings.":
+        "مسدود شد: برنامهٔ Upstream نتوانست امضای نسخهٔ نصب‌شدهٔ {name} را بررسی کند و این فایل هم امضای دیجیتال ندارد. "
+        "چیزی نصب نشد. این رفتار را در تنظیمات می‌توانی عوض کنی.",
+    "Upstream couldn't check the installed copy of {name}'s signature, and this file isn't digitally signed.":
+        "برنامهٔ Upstream نتوانست امضای نسخهٔ نصب‌شدهٔ {name} را بررسی کند و این فایل هم امضای دیجیتال ندارد.",
 }

@@ -33,6 +33,7 @@ _ELEVATION_TYPE_LIMITED = 3                          # TokenElevationTypeLimited
 _SYNCHRONIZE = 0x00100000
 _WAIT_OBJECT_0 = 0
 _SEE_MASK_NOASYNC = 0x00000100
+_SEE_MASK_FLAG_NO_UI = 0x00000400
 _SW_SHOWNORMAL = 1
 _ERROR_CANCELLED = 1223        # the user said No to the UAC prompt
 _ERROR_INVALID_PARAMETER = 87  # OpenProcess: no process has that id (it already exited)
@@ -102,7 +103,7 @@ def _shell_execute(verb: str, file: str, params: str, directory: str) -> int:
     """ShellExecuteEx without waiting for the new process. 0 when it started, else the Windows error code."""
     info = _ShellExecuteInfo()
     info.cbSize = ctypes.sizeof(info)
-    info.fMask = _SEE_MASK_NOASYNC
+    info.fMask = _SEE_MASK_NOASYNC | _SEE_MASK_FLAG_NO_UI
     info.lpVerb = verb
     info.lpFile = file
     info.lpParameters = params
@@ -153,7 +154,7 @@ def needs_admin(status) -> bool:
     update, app = status.update, status.app
     if update is None or app.scope != "machine" or app.install_kind == "msix" or app.reg_key.startswith("WINGET\\"):
         return False
-    if update.source == "site" and not update.download_url:
+    if update.source == "site" and not update.download_url and not status.fallbacks:
         return False
     packaged = str(update.installer_type or "").lower() in _PACKAGED_TYPES
     return not (packaged or str(update.file_name or "").lower().endswith(tuple("." + t for t in _PACKAGED_TYPES)))

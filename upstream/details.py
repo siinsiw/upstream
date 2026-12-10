@@ -3,7 +3,7 @@
 gather() reads what is cheap (registry values already in InstalledApp, a few file-system checks); the slow
 parts are separate calls for a worker thread: folder_size() (a folder walk) and signer_of() (PowerShell).
 
-Repair is offered for Windows Installer products only and runs `msiexec /fa`. Modify runs the vendor's
+Repair is offered for Windows Installer products only and runs `msiexec /famus`. Modify runs the vendor's
 ModifyPath, or `msiexec /i` for a Windows Installer product, and only when the command line can be read
 safely: the program is an existing file with a drive-letter path outside the Windows folder. Nothing is
 ever run silently or without the app's own window."""
@@ -37,7 +37,8 @@ FAMILIES = {   # product names, shown as they are
     "squirrel": "Squirrel",
 }
 _ATTR_REPARSE = 0x400
-_LAUNCHABLE = (".exe", ".com", ".bat", ".cmd")
+_LAUNCHABLE = (".exe", ".msi")
+_SIGNER_RANK = {"HashMismatch": 3, "NotTrusted": 2, "NotSigned": 0}
 _OWN_UNINSTALLER = re.compile(r"unin\w*\.exe", re.I)
 _MSI_STATES = (3, 4, 5)       # INSTALLSTATE_LOCAL, SOURCE, DEFAULT: installed for this user or machine (msi.h)
 _SEE_NOASYNC, _SEE_NO_UI = 0x00000100, 0x00000400
@@ -70,8 +71,11 @@ class AppDetails:
 def format_size(size: int) -> str:
     value = float(size)
     for unit in ("B", "KB", "MB", "GB"):
-        if value < 1024 or unit == "GB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        if unit == "B":
+            if value < 1024:
+                return f"{value:.0f} B"
+        elif unit == "GB" or round(value, 1) < 1024:
+            return f"{value:.1f} {unit}"
         value /= 1024
     return ""
 
@@ -96,8 +100,8 @@ def installer_family(app: InstalledApp) -> str:
 
 def _in_cache(folder: str) -> bool:
     """Inside a Package Cache folder, or in a {GUID} folder (where Burn and Windows Installer keep their copies)."""
-    parts = folder.replace("/", "\\").lower().split("\\")
-    return "package cache" in parts or bool(GUID.fullmatch(parts[-1].upper()))
+    parts = [p for p in folder.replace("/", "\\").split("\\") if p]
+    return any(p.lower() == "package cache" or GUID.fullmatch(p) for p in parts)
 
 
 def install_folder(app: InstalledApp) -> str:
@@ -116,13 +120,30 @@ def install_folder(app: InstalledApp) -> str:
     return ""
 
 
+def _long_path(path: str) -> str:
+    """Extended-length Windows path (`\\\\?\\...`) so deep directories past MAX_PATH can still be walked."""
+    if os.name != "nt" or not path or path.startswith("\\\\?\\"):
+        return path
+    abs_path = os.path.abspath(path)
+    if abs_path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_path[2:]
+    return "\\\\?\\" + abs_path
+
+
 def folder_size(folder: str, seconds: float = FOLDER_SECONDS, max_entries: int = FOLDER_ENTRIES,
                 cancel=None) -> tuple[int, bool]:
     """(bytes, complete): the sum of the file sizes under `folder`. Links and junctions are not followed. The
     walk stops after `seconds` or `max_entries` entries (or when `cancel` is set); the bytes counted so far are then a lower bound."""
+    root = _long_path(folder)
+    try:
+        root_info = os.lstat(root)
+    except OSError:
+        return 0, True
+    if getattr(root_info, "st_file_attributes", 0) & _ATTR_REPARSE:
+        return 0, True
     total = seen = 0
     deadline = time.monotonic() + seconds
-    pending = [folder]
+    pending = [root]
     while pending:
         try:
             with os.scandir(pending.pop()) as entries:
@@ -134,7 +155,7 @@ def folder_size(folder: str, seconds: float = FOLDER_SECONDS, max_entries: int =
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    if info.st_file_attributes & _ATTR_REPARSE:
+                    if getattr(info, "st_file_attributes", 0) & _ATTR_REPARSE:
                         continue
                     if stat.S_ISDIR(info.st_mode):
                         pending.append(entry.path)
@@ -166,21 +187,36 @@ def web_links(app: InstalledApp, repo: str | None = None, page_url: str | None =
     return found[:MAX_LINKS]
 
 
+def invalidate_signer(app: InstalledApp) -> None:
+    """Drop any cached signature result for `app` (for example after a repair or update)."""
+    for key in [k for k in _signed if k[0] == app.reg_key]:
+        _signed.pop(key, None)
+
+
 def signer_of(app: InstalledApp) -> tuple[str, str]:
     """(Authenticode status, signer CN) of the app's own program: its icon file, an exe in its folder named like it, its uninstaller.
-    The first file with a valid signature decides. Statuses are PowerShell's (Valid, NotSigned, HashMismatch,
-    NotTrusted, ...), plus Unknown when PowerShell could not answer and NoFile when there is nothing to check
-    (Store apps, entries with no program). Slow: call from a thread."""
+    The first file with a valid signature decides; otherwise the most severe finding (HashMismatch > NotTrusted > other > NotSigned)
+    wins. Statuses are PowerShell's (Valid, NotSigned, HashMismatch, NotTrusted, ...), plus Unknown when PowerShell could not answer
+    and NoFile when there is nothing to check (Store apps, entries with no program). Slow: call from a thread."""
     key = (app.reg_key, app.version)
     if key in _signed:
         return _signed[key]
     folder = install_folder(app)
     candidates = (app.icon_path, trust._named_exe(folder, app.name) if folder else "",
                   _split_command(app.uninstall_string)[0])
-    files = list(dict.fromkeys(p for p in candidates if trust._signable(p)))
+    seen_paths: set[str] = set()
+    files: list[str] = []
+    for p in candidates:
+        if not trust._signable(p):
+            continue
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm not in seen_paths:
+            seen_paths.add(norm)
+            files.append(p)
     if not files:
         return "NoFile", ""
-    first = None
+    best: tuple[str, str] | None = None
+    best_rank = -1
     for path in files:
         try:
             status, signer = installer.signature(Path(path))
@@ -192,9 +228,11 @@ def signer_of(app: InstalledApp) -> tuple[str, str]:
             return _signed[key]
         if status == "Unknown":
             return "Unknown", ""
-        first = first or (status, signer)
-    _signed[key] = first
-    return first
+        rank = _SIGNER_RANK.get(status, 1)
+        if best is None or rank > best_rank:
+            best, best_rank = (status, signer), rank
+    _signed[key] = best
+    return best
 
 
 # --- Repair and Modify ---------------------------------------------------------------
@@ -232,11 +270,18 @@ def repair_blocker(app: InstalledApp) -> tuple[str, dict] | None:
 
 def _safe_program(program: str) -> bool:
     """An existing program file with a drive-letter path outside the Windows folder (no network paths, no
-    cmd.exe or rundll32.exe turning a registry text into a script)."""
+    cmd.exe or rundll32.exe turning a registry text into a script, no links pointing into Windows)."""
     if not (re.match(r"[A-Za-z]:[\\/]", program) and program.lower().endswith(_LAUNCHABLE) and os.path.isfile(program)):
         return False
+    real = os.path.realpath(program)
+    if not (re.match(r"[A-Za-z]:[\\/]", real) and real.lower().endswith(_LAUNCHABLE)):
+        return False
     windows = os.environ.get("SystemRoot")
-    return not (windows and _under(program, windows))
+    if windows:
+        real_win = os.path.realpath(windows)
+        if _under(real, windows) or _under(real, real_win):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -252,9 +297,10 @@ def _modify_command(app: InstalledApp) -> _Command:
     if app.no_modify or app.reg_key.startswith(STORE_PREFIX):
         return none
     raw = app.modify_path.strip()
+    expanded = os.path.expandvars(raw) if raw else ""
     program, args = _split_command(raw) if raw else ("", "")
     if program and not _is_exe(program, "msiexec", "msiexec.exe"):
-        if raw.isprintable() and _safe_program(program):
+        if expanded.isprintable() and program.isprintable() and args.isprintable() and _safe_program(program):
             return _Command(program, args)
         return _Command(blocked=(N_("Upstream won't run the Modify command of {name}: its program is missing or "
                                     "not safe to start."), values))
@@ -294,13 +340,13 @@ def gather(app: InstalledApp, measure: bool = False) -> AppDetails:
 
 
 def repair(app: InstalledApp, progress, cancel=None) -> tuple[bool, str, dict]:
-    """Repair a Windows Installer app: msiexec /fa, with its progress window and, for a machine-wide app, Windows' own permission
+    """Repair a Windows Installer app: msiexec /famus, with its progress window and, for a machine-wide app, Windows' own permission
     prompt. Waits for it to finish. progress(template, **values). Returns (ok, English template, values)."""
     blocker = repair_blocker(app)
     if blocker:
         return False, *blocker
     name = {"name": app.name}
-    params = f"/fa {_msi_product(app)} /passive /norestart"
+    params = f"/famus {_msi_product(app)} /passive /norestart"
     log.info("%s: repair: msiexec %s", app.name, params)
     progress("Repairing {name}…", **name)
     try:

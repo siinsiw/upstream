@@ -485,13 +485,19 @@ class NotificationTest(BackgroundCase):
         self.assertEqual(plain(self.tray.messages[0][1]),
                          i18n.FA["{name} {version} is ready to install"].format(name="Echo", version="3.1"))
 
-    def test_without_a_tray_icon_nothing_is_shown(self):
+    def test_without_a_tray_icon_nothing_is_shown_and_not_marked_notified(self):
         self.bg.tray = None
         with self.assertLogs("upstream.background", "INFO") as logs:
             self.assertFalse(self.bg.notify("Title", "Body"))
         self.assertIn("Title", logs.output[0])
         self.window.add(make_status("Alpha"))
         self.bg.scan_finished()                          # must not raise
+        self.assertEqual(self.settings.data.get("notified", []), [])
+        # Once a tray appears later, the unannounced update is still delivered.
+        self.bg.tray = self.tray
+        self.bg.scan_finished()
+        self.assertEqual(self.tray.messages, [("1 update ready", "Alpha 2.0 is ready to install")])
+        self.assertEqual(self.settings.data["notified"], ["alpha@2.0"])
 
     def test_scan_finished_refreshes_the_tray(self):
         self.bg.scan_finished()
@@ -663,9 +669,35 @@ class AutoUpdateTest(BackgroundCase):
                 self.bg.scan_finished()
                 self.assertEqual(len(self.window.requests), 2)
 
+    def test_major_pin_allows_same_major_auto_update_and_blocks_next_major(self):
+        same_major = self.window.add(make_status("Alpha", "1.5", pin={"mode": "major", "version": "1.0"}))
+        self.window.add(make_status("Charlie", "2.0", pin={"mode": "major", "version": "1.0"}))
+        self.bg.scan_finished()
+        self.assertEqual(self.window.requests, [(same_major.uid, True, True)])
+
+    def test_release_cooldown_held_until_skips_auto_update(self):
+        import time
+        held = self.window.add(make_status("Alpha", "2.0"))
+        held.update.held_until = time.time() + 3600
+        ready = self.window.add(make_status("Charlie", "2.0"))
+        ready.update.held_until = time.time() - 10
+        with self.assertLogs("upstream.background", "INFO") as logs:
+            self.bg.scan_finished()
+        self.assertIn("holding new release", "\n".join(logs.output))
+        self.assertEqual(self.window.requests, [(ready.uid, True, True)])
+
+    def test_still_running_cancellation_retries_on_next_scan(self):
+        alpha = self.window.add(make_status("Alpha"))
+        self.bg.scan_finished()
+        self.assertEqual(self.settings.data["auto_tried"], ["alpha@2.0"])
+        self.bg.auto_finished(alpha.uid, False, "Update cancelled: {name} is still running.")
+        self.assertEqual(self.settings.data["auto_tried"], [])
+        self.bg.scan_finished()
+        self.assertEqual(len(self.window.requests), 2)
+
     def test_any_other_end_keeps_the_version_tried(self):
         for ok, template in [(True, "Installed {version}"), (False, "Install failed"),
-                             (False, "Update cancelled: {name} is still running."), (False, ""), (False, None),
+                             (False, ""), (False, None),
                              (False, "Not updated: the battery is at 5%")]:
             with self.subTest(ok=ok, template=template):
                 self.settings.data["auto_tried"] = []
@@ -786,6 +818,44 @@ class TrayLifecycleTest(BackgroundCase):
         self.window.close()
         pump()
         self.assertEqual(self.window.quits, 1)
+
+    def test_closing_while_busy_with_modal_confirm_still_quits_not_zombie(self):
+        self.settings.data["tray_enabled"] = True
+        self.bg.start()
+
+        def close_after_modal(event):
+            dlg = QDialog(self.window)
+            dlg.setModal(True)
+            QTimer.singleShot(20, dlg.accept)
+            dlg.exec()
+            event.accept()
+
+        self.window.closeEvent = close_after_modal
+        self.window.show()
+        self.window.close()
+        pump()
+        self.assertEqual(self.window.quits, 1)
+
+    def test_cancelling_modal_close_does_not_quit_and_later_tray_hide_stays_alive(self):
+        self.settings.data["tray_enabled"] = True
+        self.bg.start()
+
+        def cancel_after_modal(event):
+            dlg = QDialog(self.window)
+            dlg.setModal(True)
+            QTimer.singleShot(20, dlg.reject)
+            dlg.exec()
+            event.ignore()
+
+        self.window.closeEvent = cancel_after_modal
+        self.window.show()
+        self.window.close()
+        pump()
+        self.assertEqual(self.window.quits, 0)
+        self.assertTrue(self.window.isVisible())
+        self.window.hide()
+        pump()
+        self.assertEqual(self.window.quits, 0)
 
     def test_closing_to_the_tray_does_not_quit(self):
         self.settings.data.update(tray_enabled=True, close_to_tray=True)

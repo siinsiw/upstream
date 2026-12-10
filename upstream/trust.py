@@ -49,19 +49,22 @@ class _Usual:
     strong: bool                   # a certificate name (remembered or read from the installed files), not registry text
 
 
+class _Unconfirmed(str):
+    """Empty string returned when the installed app's signature check failed (final=False)."""
+
+
 def _tokens(name: str) -> frozenset[str]:
     text = re.sub(r"[.'’]", "", (name or "").lower())
     return frozenset(re.findall(r"\w+", text)) - _LEGAL
 
 
 def _same_publisher(usual: str, signer: str, strong: bool = True) -> bool:
-    """Case, punctuation, word order and legal forms are ignored. Certificate names must then be equal, so
-    'Microsoft Corporation Fake Ltd' is not 'Microsoft Corporation'. Registry text (strong=False) is only a hint
-    and may be shorter than the certificate name: every word of it must appear in the signer's name."""
+    """Case, punctuation, word order and legal forms are ignored. Normalized token sets must match
+    exactly (never a loose subset), so arbitrary added words cannot spoof a publisher name."""
     x, y = _tokens(usual), _tokens(signer)
     if not (x and y):
         return False
-    return x == y if strong else x <= y
+    return x == y
 
 
 def _approved(settings, ident: str) -> list[str]:
@@ -105,6 +108,8 @@ def _signable(path: str) -> bool:
 def _named_exe(location: str, name: str) -> str:
     """An executable in the install folder whose file name looks like the app's name ('' when none does)."""
     key = re.sub(r"[\W_]+", "", name.lower())
+    if len(key) < 3:
+        return ""
     try:
         entries = sorted((e for e in os.scandir(location) if e.is_file() and e.name.lower().endswith(".exe")),
                          key=lambda e: e.name.lower())
@@ -138,43 +143,68 @@ def _lookup(app: InstalledApp) -> tuple[str, bool]:
 
 
 def _installed_signer(app: InstalledApp) -> str:
-    """Who signed the installed app ('' when nothing found is signed). Cached per app and version, so
-    an unsigned app costs its few PowerShell starts only once."""
+    """Who signed the installed app ('' when nothing found is signed, or _Unconfirmed('') when the
+    check itself failed). Confirmed results are cached per app and version."""
     key = (app.reg_key, app.version)
     if key not in _cache:
         signer, final = _lookup(app)
         if not final:
-            return signer
+            return _Unconfirmed("")
         _cache[key] = signer
     return _cache[key]
 
 
-def _expected(settings, app: InstalledApp) -> _Usual | None:
+def _expected(settings, app: InstalledApp) -> tuple[_Usual | None, bool]:
+    """(usual publisher, baseline_unknown). baseline_unknown is True when no remembered signer exists
+    and checking the installed copy's files failed."""
     remembered = str(_signers(settings).get(app.ident) or "").strip()
     if _tokens(remembered):
-        return _Usual(remembered, True)
+        return _Usual(remembered, True), False
     installed = _installed_signer(app)
     if _tokens(installed):
-        return _Usual(installed, True)
+        return _Usual(installed, True), False
+    unknown = isinstance(installed, _Unconfirmed)
     if _tokens(app.publisher):
-        return _Usual(app.publisher.strip(), False)
-    return None
+        return _Usual(app.publisher.strip(), False), unknown
+    return None, unknown
 
 
 # Second paragraph shared by the "Windows couldn't verify the signature" questions.
 _UNVERIFIED_DETAIL = N_(
     "The certificate may be untrusted, revoked or expired, or the file may have been altered. If you didn't "
     "expect this, choose “Don't install” and get the update from the app's official website.")
+_UNSIGNED_DETAIL = N_(
+    "Without a signature there is no way to tell who made the file. If you didn't expect this, choose "
+    "“Don't install” and get the update from the app's official website.")
 
 
 def _judge(policy: str, usual: _Usual | None, app: InstalledApp, status: str, signer: str,
-           approved: tuple[str, ...] = ()) -> Decision:
+           approved: tuple[str, ...] = (), *, baseline_unknown: bool = False) -> Decision:
     signed = status == "Valid" and bool(signer)
     strong = usual is not None and usual.strong
     if signed:
         if usual is None:
-            log.info("%s: nothing known about its publisher (%s %s), allowing", app.name, status, signer)
-            return Decision("allow")
+            if not baseline_unknown:
+                log.info("%s: nothing known about its publisher (%s %s), allowing", app.name, status, signer)
+                return Decision("allow")
+            if any(_same_publisher(name, signer) for name in approved):
+                log.info("%s: signed by %s, which you accepted earlier", app.name, signer)
+                return Decision("allow")
+            values = {"name": app.name, "signer": signer}
+            if policy == "block":
+                return Decision(
+                    "block",
+                    "Blocked: Upstream couldn't check the installed copy of {name}'s signature to compare it with "
+                    "{signer}. Nothing was installed. You can change this in Settings.",
+                    values,
+                )
+            return Decision(
+                "ask",
+                "Upstream couldn't check the installed copy of {name}'s signature, so it can't confirm {signer} is "
+                "the usual publisher.",
+                values,
+                _UNVERIFIED_DETAIL,
+            )
         if _same_publisher(usual.name, signer, usual.strong):
             log.info("%s: signed by %s, the usual publisher (%s)", app.name, signer, usual.name)
             return Decision("allow")
@@ -182,7 +212,7 @@ def _judge(policy: str, usual: _Usual | None, app: InstalledApp, status: str, si
             log.info("%s: signed by %s, which you accepted earlier", app.name, signer)
             return Decision("allow")
         values = {"name": app.name, "usual": usual.name, "signer": signer}
-        if policy == "block" and strong:
+        if policy == "block" and (strong or baseline_unknown):
             return Decision("block", "Blocked: {name} is normally published by {usual}, but this file is signed by "
                                      "{signer}. Nothing was installed. You can change this in Settings.", values)
         return Decision(
@@ -190,9 +220,9 @@ def _judge(policy: str, usual: _Usual | None, app: InstalledApp, status: str, si
             "This can happen when a company is renamed or sold, but it can also mean the download was swapped. "
             "If you didn't expect it, choose “Don't install” and get the update from the app's official website.")
 
-    if not strong:
-        # Without a certificate name to compare with, only "no signature" and "could not ask" are normal: most
-        # open-source apps are unsigned, and the registry text does not say whether the app was ever signed.
+    if not strong and not baseline_unknown:
+        # Without a certificate name to compare with (and when the installed copy was confirmed unsigned),
+        # only "no signature" and "could not ask" are normal: most open-source apps are unsigned.
         if status == "Valid":
             log.info("%s: valid signature without a readable name and no signed baseline, allowing", app.name)
             return Decision("allow")
@@ -206,13 +236,27 @@ def _judge(policy: str, usual: _Usual | None, app: InstalledApp, status: str, si
     block = policy == "block"
     values = {"name": app.name} if usual is None else {"name": app.name, "usual": usual.name}
     if status == "NotSigned":
+        if baseline_unknown and not strong:
+            if block:
+                return Decision(
+                    "block",
+                    "Blocked: Upstream couldn't check the installed copy of {name}'s signature, and this file isn't "
+                    "digitally signed. Nothing was installed. You can change this in Settings.",
+                    {"name": app.name},
+                )
+            return Decision(
+                "ask",
+                "Upstream couldn't check the installed copy of {name}'s signature, and this file isn't digitally "
+                "signed.",
+                {"name": app.name},
+                _UNSIGNED_DETAIL,
+            )
         if block:
             return Decision("block", "Blocked: {name} is normally signed by {usual}, but this file isn't digitally "
                                      "signed. Nothing was installed. You can change this in Settings.", values)
         return Decision(
             "ask", "{name} is normally signed by {usual}, but this file isn't digitally signed.", values,
-            "Without a signature there is no way to tell who made the file. If you didn't expect this, choose "
-            "“Don't install” and get the update from the app's official website.")
+            _UNSIGNED_DETAIL)
     if usual is None:
         if block:
             return Decision("block", "Blocked: Windows couldn't verify the digital signature of this file for "
@@ -230,9 +274,10 @@ def _judge(policy: str, usual: _Usual | None, app: InstalledApp, status: str, si
 def _baseline_only(usual: _Usual | None, app: InstalledApp, status: str, signer: str,
                    approved: tuple[str, ...]) -> Decision:
     """The rule for an unattended install of a file with no published checksum: only a Valid signature by the app's
-    known publisher passes. Unsigned open-source builds, and signers nobody knows, are left for the user to install."""
+    strong known publisher (remembered certificate or installed binary's certificate, never registry text alone)
+    passes. Unsigned open-source builds, and signers nobody knows, are left for the user to install."""
     if status == "Valid" and signer:
-        if usual is not None and _same_publisher(usual.name, signer, usual.strong):
+        if usual is not None and usual.strong and _same_publisher(usual.name, signer, True):
             log.info("%s: no checksum, but signed by %s, the usual publisher (%s)", app.name, signer, usual.name)
             return Decision("allow")
         if any(_same_publisher(name, signer) for name in approved):
@@ -253,9 +298,9 @@ def evaluate(settings, app: InstalledApp, sig_status: str, signer: str, *, requi
     policy = _policy(settings)
     if policy == "off":
         return Decision("allow")
-    usual, approved = _expected(settings, app), tuple(_approved(settings, app.ident))
+    (usual, baseline_unknown), approved = _expected(settings, app), tuple(_approved(settings, app.ident))
     decision = (_baseline_only(usual, app, status, signer, approved) if require_baseline
-                else _judge(policy, usual, app, status, signer, approved))
+                else _judge(policy, usual, app, status, signer, approved, baseline_unknown=baseline_unknown))
     if decision.action != "allow":
         log.warning("%s: %s - %s", app.name, decision.action, english(decision.template, decision.values))
     return decision

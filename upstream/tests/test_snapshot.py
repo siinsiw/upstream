@@ -180,13 +180,28 @@ class UpdatedSinceTest(TempSnapshot):
         return {s.app.name: s for s in load_snapshot()[0]}
 
     def test_an_app_updated_by_hand_since_takes_the_registry_version_and_loses_its_offer(self):
+        self.plain.set_note("Held at {version}", version="3.0")
+        save_snapshot(self.statuses, taken=1_700_000_000.0)
         self.registry = [self.newer(self.plain, "4.0.0"), self.held.app]
         rows = self.load()
         demo = rows["Demo"]
         self.assertEqual((demo.app.version, demo.app.install_location), ("4.0.0", r"C:\Moved"))
         self.assertIsNone(demo.update)
         self.assertEqual((demo.fallbacks, demo.badges), ([], []))
+        self.assertEqual((demo.note, demo.note_args, demo.winget_available), ("", {}, ""))
         self.assertEqual((demo.repo, demo.winget_id), ("o/demo", "Demo.App"))       # the rest is the snapshot's
+
+    def test_new_update_and_app_fields_round_trip_in_snapshot(self):
+        app = make_app("OrphanApp", "1.0", orphan=True, reg_key=r"HKLM64\OrphanApp")
+        upd = Update("github", "2.0", "o/r", published_at=1_700_000_100.0, held_until=1_700_086_500.0,
+                     winget_pinned=True)
+        status = AppStatus(app, update=upd)
+        self.assertTrue(save_snapshot([status], taken=1_700_000_200.0))
+        loaded, _ = load_snapshot()
+        self.assertEqual(loaded, [status])
+        self.assertTrue(loaded[0].app.orphan)
+        self.assertEqual((loaded[0].update.published_at, loaded[0].update.held_until, loaded[0].update.winget_pinned),
+                         (1_700_000_100.0, 1_700_086_500.0, True))
 
     def test_rows_whose_version_is_unchanged_keep_everything(self):
         self.registry = [self.plain.app, self.held.app]

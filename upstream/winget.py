@@ -28,17 +28,27 @@ from .versioning import compare
 log = logging.getLogger("upstream.winget")
 
 CREATE_NO_WINDOW = 0x08000000
-META_VERSION = 2   # the shape of what show() returns; the scanner re-reads older cache entries
+META_VERSION = 3   # the shape of what show() returns; the scanner re-reads older cache entries
+NOTES_LIMIT = 20_000
 SIZE_TIMEOUT = 4.0       # seconds one size request may take
 MIN_INSTALLER_BYTES = 8 * 1024   # a "download" smaller than this is an error page, not an installer
 _URL = re.compile(r"https?://[^\s\"'<>]+")
 _ARP_ID = re.compile(r"^ARP\\(Machine|User)\\(?:X64|X86|ARM64)\\(.+)$", re.I)
 _ARCH_TAG = re.compile(r"(?<![a-z0-9])(x64|x86|arm64|amd64|64-bit|32-bit)(?![a-z0-9])", re.I)
-_SIZE = re.compile(r"([\d.]+)\s*(KB|MB|GB)\s*/\s*([\d.]+)\s*(KB|MB|GB)", re.I)
+_SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*(KB|MB|GB)\s*/\s*(\d+(?:\.\d+)?)\s*(KB|MB|GB)", re.I)
 _PERCENT = re.compile(r"(\d{1,3})\s*%")
 # English lines winget prints once the download is over; other languages are caught by the output's shape (see update).
 _INSTALL_STARTS = re.compile(r"starting package install|verified installer hash", re.I)
 _UNITS = {"KB": 1, "MB": 1024, "GB": 1024 * 1024}
+_HEX_HASH = re.compile(r"[0-9a-f]{32,}", re.I)
+_VERSION_KEYS = {
+    "version", "versión", "versão", "versione", "wersja", "версия", "版本", "バージョン", "버전", "verze", "sürüm",
+}
+_NOTES_KEYS = {
+    "release notes", "releasenotes", "versionshinweise", "notes de publication", "notas de la versión",
+    "notas de versão", "note sulla versione", "примечания к выпуску", "发行说明", "版本说明", "リリース ノート",
+    "릴리스 정보",
+}
 
 
 def available() -> bool:
@@ -51,14 +61,28 @@ def _lines(raw: bytes) -> list[str]:
     return [line.split("\r")[-1].rstrip() for line in text.split("\n")]
 
 
-def _run(args: list[str], timeout: int = 300) -> list[str]:
-    r = subprocess.run(["winget", *args, "--disable-interactivity"], capture_output=True,
-                       timeout=timeout, creationflags=CREATE_NO_WINDOW)
+def _run(args: list[str], timeout: int = 300, *, check: bool = False) -> list[str]:
+    r = subprocess.run(["winget", *args, "--accept-source-agreements", "--disable-interactivity"],
+                       capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW)
+    if check and r.returncode != 0:
+        raise subprocess.CalledProcessError(r.returncode, r.args, r.stdout, r.stderr)
     return _lines(r.stdout)
 
 
 def _width(ch: str) -> int:
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _starts(header: str) -> list[int]:
+    """Where each header word begins, in screen cells. winget pads every column to its widest cell and puts
+    at least one space between columns (CJK characters take two cells)."""
+    starts, col, before = [], 0, " "
+    for ch in header:
+        if before == " " and ch != " ":
+            starts.append(col)
+        col += _width(ch)
+        before = ch
+    return starts
 
 
 def _cut(row: str, starts: list[int]) -> list[str]:
@@ -79,9 +103,9 @@ def _parse_table(lines: list[str]) -> list[list[str]]:
             break
     else:
         return []
-    starts = [0] + [m.end() for m in re.finditer(r" {2,}", header.rstrip())]
+    starts = _starts(header.rstrip())
     if len(starts) < 3:
-        starts = [0] + [m.end() for m in re.finditer(r" +", header.rstrip())]
+        return []
     rows = []
     for line in body:
         if not line.strip():
@@ -184,33 +208,57 @@ def match_rows(apps, rows: list[WingetRow]) -> dict[str, WingetRow]:
     return by_key
 
 
-def show(pkg_id: str) -> dict:
-    """Manifest facts for one package. Labels are localised, so URLs are
-    classified by key text when it is English and by shape otherwise."""
-    lines = _run(["show", "--id", pkg_id, "--exact", "--source", "winget"], timeout=120)
+def show(pkg_id: str) -> dict | None:
+    """Manifest facts for one package, or None on a non-zero exit (offline / transient error). Labels are localised,
+    so URLs are classified by key text when it is English and by shape otherwise."""
+    try:
+        lines = _run(["show", "--id", pkg_id, "--exact", "--source", "winget"], timeout=120, check=True)
+    except subprocess.CalledProcessError as e:
+        log.warning("winget show %s failed with exit code %s", pkg_id, e.returncode)
+        return None
     meta = {"v": META_VERSION, "urls": [], "installer_url": None, "installer_type": None,
-            "homepage": None, "version": None}
+            "homepage": None, "version": None, "release_notes": ""}
+    notes_lines: list[str] = []
+    notes_indent: int | None = None
     for line in lines:
-        key, sep, value = line.strip().partition(":")
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" \t"))
+        if notes_indent is not None:
+            if not stripped:
+                notes_lines.append("")
+                continue
+            if indent > notes_indent:
+                notes_lines.append(stripped)
+                continue
+            notes_indent = None
+        key, sep, value = stripped.partition(":")
         if not sep:
             continue
         key, value = key.strip().lower(), value.strip()
-        url = _URL.search(value)
         # Every GitHub link on the page, whatever its label says: the scanner scores them against the app.
         for found in _URL.findall(line):
             found = found.rstrip(".,;)")
             if "github.com/" in found.lower() and found not in meta["urls"] and len(meta["urls"]) < 12:
                 meta["urls"].append(found)
-        if meta["version"] is None and re.fullmatch(r"\d[\w.\-+]*", value):
+        if key in _NOTES_KEYS:
+            notes_indent = indent
+            if value:
+                notes_lines.append(value)
+            continue
+        if (meta["version"] is None and key in _VERSION_KEYS
+                and re.fullmatch(r"\d[\w.\-+]*", value) and not _HEX_HASH.fullmatch(value)):
             meta["version"] = value
+        url = _URL.search(value)
         if url:
-            u = url.group(0)
+            u = url.group(0).rstrip(".,;)")
             if "installer" in key or "/releases/download/" in u.lower():
                 meta["installer_url"] = meta["installer_url"] or u
             elif key == "homepage":
                 meta["homepage"] = u
         elif key == "installer type":
             meta["installer_type"] = value.lower()
+    if notes_lines:
+        meta["release_notes"] = "\n".join(notes_lines).strip()[:NOTES_LIMIT]
     return meta
 
 
@@ -296,7 +344,8 @@ def _update_args(pkg_id: str, mode: str, version: str | None) -> list[str]:
                 "--force", *flags]
     if mode not in ("upgrade", "install"):
         raise ValueError(f"Unknown winget mode: {mode!r}")
-    return ["winget", mode, "--id", pkg_id, "--exact", "--source", "winget", *flags]
+    ver = ["--version", version] if version else []
+    return ["winget", mode, "--id", pkg_id, *ver, "--exact", "--source", "winget", *flags]
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -391,10 +440,14 @@ def update(pkg_id: str, mode: str, on_progress, on_line, *, cancel=None, on_inst
         except queue.Empty:
             continue
         if chunk is None:
-            break
-        buf += chunk
-        parts = re.split(rb"[\r\n]", buf)
-        buf = parts.pop()
+            if not buf:
+                break
+            parts, buf, eof = [buf], b"", True
+        else:
+            buf += chunk
+            parts = re.split(rb"[\r\n]", buf)
+            buf = parts.pop()
+            eof = False
         for part in parts:
             text = part.decode("utf-8", "replace").strip()
             if len(text) <= 2:
@@ -412,12 +465,15 @@ def update(pkg_id: str, mode: str, on_progress, on_line, *, cancel=None, on_inst
                     on_progress(int(done * 100 / total) if total else -1)
                     if total and done >= total:
                         begin_install()
-            elif pct and not re.search(r"[A-Za-z]{4,}", text):
-                begin_install()
+            elif pct:
+                if not any(ch.isalpha() for ch in text) or _INSTALL_STARTS.search(text):
+                    begin_install()
             elif re.search(r"\w{3,}", text):
                 last = text
                 on_line(text)
                 if downloading or _INSTALL_STARTS.search(text):
                     begin_install()
+        if eof:
+            break
     code = proc.wait()
     return code & 0xFFFFFFFF, last

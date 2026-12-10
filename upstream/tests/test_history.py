@@ -230,10 +230,18 @@ class StoreTests(Base):
         self.write_lines(self.line(1), path=self.old_file)
         history.record("update", "x")
         history.clear()
+        self.assertIsNone(history._clean_file)
         self.assertEqual((history.load(), self.file.exists(), self.old_file.exists()), ([], False, False))
         history.clear()
+        # A mid-line file written after clear() must get a leading newline before the next record.
+        self.file.write_bytes(b'{"id": "torn"')
         history.record("update", "again")
         self.assertEqual([e.name for e in history.load()], ["again"])
+
+    def test_deeply_nested_json_recursion_error_is_skipped(self):
+        deep = "[" * 2000 + "]" * 2000
+        self.write_lines(self.line(1, "before"), deep, self.line(2, "after"))
+        self.assertEqual([e.name for e in history.load()], ["after", "before"])
 
 
 def rows_of(page: HistoryPage) -> list[HistoryRow]:

@@ -17,13 +17,16 @@ from PySide6.QtGui import QCursor, QDesktopServices, QIcon, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFileIconProvider, QFrame,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSizePolicy, QSplitter, QStackedWidget, QTextBrowser,
+    QVBoxLayout, QWidget,
 )
 
-from .. import badges, details, discover, elevation, export, history, pins, scanner as scan_store
+from .. import (
+    badges, details, discover, elevation, export, history, importer, pins, scanner as scan_store, selfupdate,
+)
 from ..context import CancelToken, Question, UpdateContext
 from ..errors import Cancelled
-from ..i18n import N_, english, num, render, tr, trn
+from ..i18n import N_, SOURCE_LABELS, english, isolate, num, render, tr, trn
 from ..scanner import AppStatus, Scanner
 from ..updater import Updater
 from ..versioning import compare
@@ -32,14 +35,19 @@ from .discover import DiscoverPage
 from .history import HistoryPage
 from .library import LibraryPage
 from .locale import apply_language as apply_qt_language
+from .preflight import ImportDialog, PreflightDialog
 from .settings import SettingsDialog
-from .theme import app_icon, apply_theme, letter_avatar
+from .startup import StartupPage
+from .theme import app_icon, apply_theme, apply_window_chrome, extract_file_icon, letter_avatar, repolish
 from .uninstall import RESULT_TITLES, BackupsDialog, BatchUninstallDialog, UninstallDialog, running as uninstalls_running
-from .widgets import AppRow, SourceDialog
+from .widgets import AppRow, ElidedLabel, SourceDialog, direction_of
 
 log = logging.getLogger("upstream.ui")
 
-TABS = {"updates": "Updates", "all": "All apps", "discover": "Discover", "history": "History", "ignored": "Ignored"}
+TABS = {
+    "updates": "Updates", "all": "All apps", "startup": "Startup", "discover": "Discover",
+    "history": "History", "ignored": "Ignored",
+}
 COUNTED = ("updates", "all", "ignored")     # the tabs whose label carries a count
 SEARCHED = ("updates", "all", "ignored")    # the tabs the search box above the list filters
 UPDATE_SORTS = (("name", N_("Name")), ("size", N_("Download size, largest first")), ("publisher", N_("Publisher")))
@@ -82,6 +90,7 @@ class Bus(QObject):
     log_line = Signal(str)
     question = Signal(object, object)                    # context.Question, _Answer
     versions_found = Signal(str, object)                 # uid, versions winget knows (newest first)
+    self_update_found = Signal(object)                   # selfupdate.SelfUpdate | None
 
 
 class _Answer:
@@ -345,11 +354,19 @@ class MainWindow(QMainWindow):
         self.icon_cache: dict = {}
         self.icon_provider = QFileIconProvider()
         self.history_page: HistoryPage | None = None    # built when the tab is first opened: it reads the history file
+        self.startup_page: StartupPage | None = None    # built when the tab is first opened: reads Run keys / Startup
         self._library_statuses: list[AppStatus] = []    # the apps the All apps tab lists (not the ignored ones)
         self._skipped_uids: set[str] = set()
         self._update_rows: list[AppRow] = []
         self._stale = False                 # the list comes from the last saved scan; a fresh check is on its way
+        self._scan_error = ""               # error from the last failed scan, cleared on next scan start
         self._rescan_wanted = False         # a Discover install finished: the next check shows the new app
+        self._rechecking: set[str] = set()  # uids currently running a per-row recheck
+        self._details_busy = 0              # open DetailsDialog Repair/Modify operations currently running
+        self._batch_total = 0               # total jobs in the current active batch (for the live queue strip)
+        self._batch_done = 0
+        self._inspected_uid: str | None = None
+        self._self_update = None            # selfupdate.SelfUpdate when a newer Upstream release exists
         self._rollback_original: dict[str, tuple] = {}   # uid -> (update, fallbacks) a rollback replaced
         self._rollback_hold: dict[str, str] = {}         # uid -> version to hold the app at once its rollback succeeded
         self._looking_up: set[str] = set()               # uids whose older versions winget is being asked for
@@ -382,12 +399,15 @@ class MainWindow(QMainWindow):
         self.bus.log_line.connect(self.log_view.appendPlainText)
         self.bus.question.connect(self._on_question)
         self.bus.versions_found.connect(self._on_versions_found)
+        self.bus.self_update_found.connect(self._on_self_update)
         logging.getLogger("upstream").addHandler(UiLogHandler(self.bus))
 
         self.icon_timer = QTimer(self)
         self.icon_timer.setInterval(0)
         self.icon_timer.timeout.connect(self._load_icons)
         threading.Thread(target=self._job_loop, daemon=True).start()
+        if self.persist and self.settings.get("check_self_update", True):
+            QTimer.singleShot(2500, self._check_self_update)
 
     @staticmethod
     def _is_elevated() -> bool:
@@ -475,16 +495,63 @@ class MainWindow(QMainWindow):
         self.banner_box.hide()
         v.addWidget(self.banner_box)
 
+        # Self-update notice: shown when a newer Upstream release is available on GitHub.
+        self.self_update_box = QWidget()
+        sul = QVBoxLayout(self.self_update_box)
+        sul.setContentsMargins(0, 0, 0, 10)
+        su_frame = QFrame()
+        su_frame.setObjectName("notice")
+        su_frame.setProperty("tone", "accent")
+        su_row = QHBoxLayout(su_frame)
+        su_row.setContentsMargins(14, 8, 10, 8)
+        su_row.setSpacing(10)
+        self.self_update_label = QLabel()
+        self.self_update_label.setWordWrap(True)
+        self.self_update_open = QPushButton()
+        self.self_update_open.setCursor(Qt.PointingHandCursor)
+        self.self_update_open.clicked.connect(self._open_self_update)
+        self.self_update_dismiss = QPushButton()
+        self.self_update_dismiss.setObjectName("link")
+        self.self_update_dismiss.setCursor(Qt.PointingHandCursor)
+        self.self_update_dismiss.clicked.connect(self.self_update_box.hide)
+        su_row.addWidget(self.self_update_label, 1)
+        su_row.addWidget(self.self_update_open, 0, Qt.AlignVCenter)
+        su_row.addWidget(self.self_update_dismiss, 0, Qt.AlignVCenter)
+        sul.addWidget(su_frame)
+        self.self_update_box.hide()
+        v.addWidget(self.self_update_box)
+
+        # Live tactile queue strip: appears while updates/installs are running.
+        self.queue_strip = QFrame()
+        self.queue_strip.setObjectName("notice")
+        self.queue_strip.setProperty("tone", "accent")
+        ql = QHBoxLayout(self.queue_strip)
+        ql.setContentsMargins(14, 7, 14, 7)
+        ql.setSpacing(12)
+        self.queue_label = ElidedLabel()
+        self.queue_bar = QProgressBar()
+        self.queue_bar.setFixedWidth(140)
+        self.queue_bar.setFixedHeight(6)
+        self.queue_bar.setTextVisible(False)
+        ql.addWidget(self.queue_label, 1)
+        ql.addWidget(self.queue_bar, 0, Qt.AlignVCenter)
+        self.queue_strip.hide()
+        v.addWidget(self.queue_strip)
+
         self.scan_bar = QProgressBar()
-        self.scan_bar.setFixedHeight(3)
+        self.scan_bar.setFixedHeight(5)
         self.scan_bar.setTextVisible(False)
         self.scan_bar.hide()
         v.addWidget(self.scan_bar)
-        v.addSpacing(6)
+        v.addSpacing(8)
 
         bar = QHBoxLayout()
-        tabs = QHBoxLayout()
-        tabs.setSpacing(22)
+        bar.setSpacing(12)
+        self.tab_rail = QFrame()
+        self.tab_rail.setObjectName("tabRail")
+        tabs = QHBoxLayout(self.tab_rail)
+        tabs.setContentsMargins(4, 3, 4, 3)
+        tabs.setSpacing(4)
         self.tab_buttons: dict[str, QPushButton] = {}
         group = QButtonGroup(self)
         for key in TABS:
@@ -496,12 +563,12 @@ class MainWindow(QMainWindow):
             group.addButton(b)
             tabs.addWidget(b)
             self.tab_buttons[key] = b
-        bar.addLayout(tabs)
+        bar.addWidget(self.tab_rail)
         bar.addStretch(1)
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
-        self.search.setMinimumWidth(150)
-        self.search.setMaximumWidth(250)
+        self.search.setMinimumWidth(140)
+        self.search.setMaximumWidth(230)
         self.search.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.search.textChanged.connect(self.apply_filter)
         bar.addWidget(self.search)
@@ -535,9 +602,22 @@ class MainWindow(QMainWindow):
         self.sort_label.setBuddy(self.sort_combo)
         self.sort_combo.setCurrentIndex(self.sort_combo.findData(self._updates_sort()))
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
+        self.health_label = QLabel()
+        self.health_label.setObjectName("hint")
+        self.review_btn = QPushButton()
+        self.review_btn.setCursor(Qt.PointingHandCursor)
+        self.review_btn.clicked.connect(self.review_and_update_all)
+        self.inspector_btn = QPushButton()
+        self.inspector_btn.setCheckable(True)
+        self.inspector_btn.setCursor(Qt.PointingHandCursor)
+        self.inspector_btn.toggled.connect(self._toggle_inspector)
         tools.addWidget(self.sort_label)
         tools.addWidget(self.sort_combo)
+        tools.addSpacing(6)
+        tools.addWidget(self.health_label)
         tools.addStretch(1)
+        tools.addWidget(self.review_btn)
+        tools.addWidget(self.inspector_btn)
         up.addLayout(tools)
         up.addWidget(self.lists["updates"], 1)
         self.library = LibraryPage(self._make_row)
@@ -562,7 +642,17 @@ class MainWindow(QMainWindow):
             el.addWidget(w)
         el.addStretch(3)
         self.stack.addWidget(self.empty)
-        v.addWidget(self.stack, 1)
+
+        # Collapsible tactile side inspector for release notes & quick actions.
+        self.inspector = self._build_inspector()
+        self.inspector.hide()
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(self.stack)
+        self.splitter.addWidget(self.inspector)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        v.addWidget(self.splitter, 1)
 
         self.log_view = QPlainTextEdit()
         self.log_view.setObjectName("log")
@@ -594,6 +684,181 @@ class MainWindow(QMainWindow):
         # Start in the search box: typing filters at once, and no button looks pre-selected.
         self.search.setFocus()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_window_chrome(self)
+
+    def _build_inspector(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("inspector")
+        panel.setMinimumWidth(250)
+        panel.setMaximumWidth(340)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        self._ins_icon = QLabel()
+        self._ins_icon.setFixedSize(36, 36)
+        names = QVBoxLayout()
+        names.setSpacing(2)
+        self._ins_name = ElidedLabel("", "appName")
+        self._ins_meta = ElidedLabel("", "meta")
+        names.addWidget(self._ins_name)
+        names.addWidget(self._ins_meta)
+        self._ins_close = QPushButton("×")
+        self._ins_close.setObjectName("link")
+        self._ins_close.setCursor(Qt.PointingHandCursor)
+        self._ins_close.setFixedWidth(28)
+        self._ins_close.clicked.connect(lambda: self._toggle_inspector(False))
+        top.addWidget(self._ins_icon, 0, Qt.AlignTop)
+        top.addLayout(names, 1)
+        top.addWidget(self._ins_close, 0, Qt.AlignTop)
+        lay.addLayout(top)
+
+        ver_row = QHBoxLayout()
+        ver_row.setSpacing(8)
+        self._ins_badge = QLabel()
+        self._ins_badge.setObjectName("badge")
+        self._ins_ver = ElidedLabel("", "meta")
+        ver_row.addWidget(self._ins_badge)
+        ver_row.addWidget(self._ins_ver, 1)
+        lay.addLayout(ver_row)
+
+        self._ins_notes_title = QLabel()
+        self._ins_notes_title.setObjectName("section")
+        lay.addWidget(self._ins_notes_title)
+        self._ins_notes = QTextBrowser()
+        self._ins_notes.setReadOnly(True)
+        self._ins_notes.setOpenLinks(False)
+        self._ins_notes.setOpenExternalLinks(False)
+        self._ins_notes.document().setDefaultStyleSheet(
+            "code { font-family: Consolas, monospace; font-size: 9pt; } "
+            "h1, h2, h3 { font-size: 11pt; margin-top: 4px; margin-bottom: 4px; }"
+        )
+        self._ins_notes.anchorClicked.connect(self._open_external_url)
+        lay.addWidget(self._ins_notes, 1)
+
+        acts = QHBoxLayout()
+        acts.setSpacing(8)
+        self._ins_update = QPushButton()
+        self._ins_update.setObjectName("primary")
+        self._ins_update.setCursor(Qt.PointingHandCursor)
+        self._ins_update.clicked.connect(self._inspect_update)
+        self._ins_details = QPushButton()
+        self._ins_details.setCursor(Qt.PointingHandCursor)
+        self._ins_details.clicked.connect(self._inspect_details)
+        acts.addWidget(self._ins_update, 1)
+        acts.addWidget(self._ins_details)
+        lay.addLayout(acts)
+        return panel
+
+    @staticmethod
+    def _open_external_url(url: QUrl):
+        text = url.toString()
+        if text.lower().startswith(("http://", "https://")):
+            QDesktopServices.openUrl(url)
+
+    def _toggle_inspector(self, on: bool):
+        on = bool(on)
+        if self.inspector_btn.isChecked() != on:
+            self.inspector_btn.blockSignals(True)
+            self.inspector_btn.setChecked(on)
+            self.inspector_btn.blockSignals(False)
+        self.inspector.setVisible(on)
+        if on:
+            self._render_inspector()
+
+    def _on_row_clicked(self, uid: str):
+        self._inspected_uid = uid
+        if self.inspector.isVisible():
+            self._render_inspector()
+
+    def _render_inspector(self):
+        self._ins_notes_title.setText(tr("Release notes"))
+        self._ins_details.setText(tr("Details…"))
+        self._ins_update.setText(tr("Update"))
+        s = self.statuses.get(self._inspected_uid) if self._inspected_uid else None
+        if s is None and self._library_statuses:
+            pending = self._pending_updates()
+            s = self.statuses.get(pending[0]) if pending else self._library_statuses[0]
+            self._inspected_uid = s.uid if s else None
+        if s is None:
+            self._ins_icon.clear()
+            self._ins_name.set_full_text(tr("Inspector"))
+            self._ins_meta.set_full_text("")
+            self._ins_badge.hide()
+            self._ins_ver.set_full_text("")
+            self._ins_notes.setPlainText(tr("Select an app to see its release notes and update details."))
+            self._ins_update.setVisible(False)
+            self._ins_details.setVisible(False)
+            return
+        app, upd = s.app, s.update
+        self._ins_icon.setPixmap(self._icon_for(app))
+        self._ins_name.set_full_text(app.name)
+        self._ins_meta.set_full_text(isolate(app.publisher or tr("Unknown publisher")))
+        source = upd.source if upd else ("github" if s.repo else "winget" if s.winget_id else "")
+        self._ins_badge.setVisible(bool(source))
+        if source:
+            self._ins_badge.setText(tr(SOURCE_LABELS.get(source, "")))
+            self._ins_badge.setProperty("source", source)
+            repolish(self._ins_badge)
+        if upd:
+            size = getattr(upd, "size", 0) or 0
+            tail = f" · {num(details.format_size(size))}" if size > 0 else ""
+            self._ins_ver.set_full_text(f"{app.version or '?'} → {upd.version}{tail}")
+            notes = (upd.notes or "").strip()
+            if notes:
+                self._ins_notes.setLayoutDirection(direction_of(notes))
+                self._ins_notes.setMarkdown(notes[:12000])
+            else:
+                self._ins_notes.setPlainText(tr("No release notes for this app."))
+            self._ins_update.setVisible(True)
+            self._ins_update.setEnabled(s.uid not in self.active_jobs and not self.scanning)
+        else:
+            self._ins_ver.set_full_text(app.version or "")
+            self._ins_notes.setPlainText(s.note_text() or tr("No release notes for this app."))
+            self._ins_update.setVisible(False)
+        self._ins_details.setVisible(True)
+
+    def _inspect_update(self):
+        if self._inspected_uid:
+            self.request_update(self._inspected_uid)
+
+    def _inspect_details(self):
+        s = self.statuses.get(self._inspected_uid) if self._inspected_uid else None
+        if s:
+            self.show_details(s)
+
+    def _check_self_update(self):
+        def work():
+            found = selfupdate.check_latest()
+            try:
+                self.bus.self_update_found.emit(found)
+            except RuntimeError:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_self_update(self, found):
+        if not found:
+            return
+        self._self_update = found
+        self._sync_self_update_banner()
+
+    def _sync_self_update_banner(self):
+        if not self._self_update:
+            self.self_update_box.hide()
+            return
+        self.self_update_label.setText(tr("Upstream {version} is available.", version=self._self_update.version))
+        self.self_update_open.setText(tr("Open release"))
+        self.self_update_dismiss.setText(tr("Not now"))
+        self.self_update_box.show()
+
+    def _open_self_update(self):
+        if self._self_update and self._self_update.url.lower().startswith(("http://", "https://")):
+            QDesktopServices.openUrl(QUrl(self._self_update.url))
+
     def retranslate(self):
         """Re-apply every visible string; used at start and when the language changes."""
         self.settings_btn.setText(tr("Settings"))
@@ -601,19 +866,28 @@ class MainWindow(QMainWindow):
         self.export_menu.clear()
         for fmt in export.FORMATS:
             self.export_menu.addAction(tr(export.FORMAT_LABELS[fmt]), lambda _checked=False, f=fmt: self.export_flow(f))
+        self.export_menu.addSeparator()
+        self.export_menu.addAction(tr("Import list…"), self.import_list_flow)
         self.scan_btn.setText(tr("Check again"))
         self.cancel_all_btn.setText(tr("Cancel all"))
         self.search.setPlaceholderText(tr("Search apps"))
         self.sort_label.setText(tr("Sort by"))
         for i, (_key, label) in enumerate(UPDATE_SORTS):
             self.sort_combo.setItemText(i, tr(label))
+        self.review_btn.setText(tr("Review & update…").replace("&", "&&"))
+        self.inspector_btn.setText(tr("Inspector"))
         self.log_btn.setText(tr("Hide log") if self.log_view.isVisible() else tr("Show log"))
         self.banner_btn.setText(tr(elevation.RESTART_LABEL))
         self.banner_dismiss.setText(tr("Not now"))
+        self._sync_self_update_banner()
         self.library.retranslate()
         self.discover_page.retranslate()
+        if self.startup_page is not None:
+            self.startup_page.retranslate()
         if self.history_page is not None:
             self.history_page.retranslate()
+        if self.inspector.isVisible():
+            self._render_inspector()
         if self._hint_timer.isActive():     # a hint in the old language is not worth keeping
             self._hint_timer.stop()
             self._end_hint()
@@ -665,6 +939,8 @@ class MainWindow(QMainWindow):
         self.search.setVisible(key in SEARCHED)
         if key == "history":
             self._history_page()
+        elif key == "startup":
+            self._startup_page().ensure_loaded()
         self._sync_stack()
         if key == "discover":
             self.discover_page.focus_search()
@@ -677,6 +953,12 @@ class MainWindow(QMainWindow):
             self.history_page = HistoryPage()
             self.stack.addWidget(self.history_page)
         return self.history_page
+
+    def _startup_page(self) -> StartupPage:
+        if self.startup_page is None:
+            self.startup_page = StartupPage(lambda: [s.app for s in self.statuses.values()])
+            self.stack.addWidget(self.startup_page)
+        return self.startup_page
 
     def _save_settings(self):
         try:
@@ -693,6 +975,10 @@ class MainWindow(QMainWindow):
         dialog.history_cleared.connect(self._history_cleared)
         dialog.badges_changed.connect(self._badges_changed)
         dialog.backups_requested.connect(lambda: self.open_backups(dialog))
+        if hasattr(dialog, "export_rules_requested"):
+            dialog.export_rules_requested.connect(lambda: self.export_rules_flow(dialog))
+        if hasattr(dialog, "import_rules_requested"):
+            dialog.import_rules_requested.connect(lambda: self.import_rules_flow(dialog))
         dialog.exec()
         if dialog.sources_dirty:
             self.scanner.reset_github()
@@ -700,14 +986,15 @@ class MainWindow(QMainWindow):
 
     def apply_language(self, lang: str):
         self.settings.set("language", lang)
-        self.settings.save()
+        self._save_settings()
         apply_qt_language(QApplication.instance(), lang)
         self.retranslate()
 
     def apply_theme(self, key: str):
         self.settings.set("theme", key)
-        self.settings.save()
+        self._save_settings()
         apply_theme(QApplication.instance(), key)
+        apply_window_chrome(self)
 
     def _background_changed(self):
         if self.background is not None:
@@ -790,6 +1077,7 @@ class MainWindow(QMainWindow):
                 self._rescan_timer.start()
             return
         self._rescan_wanted = False
+        self._scan_error = ""
         self.removed.clear()
         self.scanning = True
         self.scan_btn.setEnabled(False)
@@ -848,8 +1136,11 @@ class MainWindow(QMainWindow):
     def _on_scan_failed(self, message: str):
         self.scanning = False
         self._stale = False
+        self._scan_error = message
         self.scan_bar.hide()
         self.scan_btn.setEnabled(True)
+        self._update_counts()
+        self._sync_stack()
         self._set_subtitle(tr("Check failed: {error}", error=message))
 
     def _sync_discover_installed(self):
@@ -954,6 +1245,7 @@ class MainWindow(QMainWindow):
         row.update_clicked.connect(self.request_update)
         row.cancel_clicked.connect(self.cancel_job)
         row.menu_action.connect(self.on_menu)
+        row.row_clicked.connect(self._on_row_clicked)
         row.set_badges(s.badges)
         row.set_pin(s.pin)
         row.set_auto_update(s.app.ident in self._auto_idents())
@@ -1052,15 +1344,48 @@ class MainWindow(QMainWindow):
             if shiboken6.isValid(row):
                 row.set_icon(self._icon_for(row.status.app))
 
+    @staticmethod
+    def _best_icon_path(app) -> str:
+        """Prefer a real program executable over missing icons or generic uninstaller icons (unins000.exe)."""
+        path = app.icon_path if app.icon_path and os.path.isfile(app.icon_path) else ""
+        base = os.path.basename(path).lower() if path else ""
+        is_unins = base.startswith(("unins", "uninstall", "setup"))
+        if path and not is_unins:
+            return path
+        loc = getattr(app, "install_location", "") or ""
+        if loc and os.path.isdir(loc):
+            tokens = {w for w in app.name.lower().split() if len(w) >= 3}
+            fallback = ""
+            try:
+                for entry in os.scandir(loc):
+                    if not entry.is_file():
+                        continue
+                    low = entry.name.lower()
+                    if not low.endswith(".exe") or low.startswith(("unins", "uninstall", "setup", "update", "crash", "helper")):
+                        continue
+                    stem = low[:-4]
+                    if any(tok in stem for tok in tokens):
+                        return entry.path
+                    if not fallback:
+                        fallback = entry.path
+            except OSError:
+                pass
+            if fallback:
+                return fallback
+        return path
+
     def _icon_for(self, app):
-        key = app.icon_path or f"@{app.name}"
+        path = self._best_icon_path(app)
+        key = path or f"@{app.name}"
         if key not in self.icon_cache:
-            pixmap = None
-            if app.icon_path:
-                icon = QIcon(app.icon_path) if app.icon_path.lower().endswith(".ico") \
-                    else self.icon_provider.icon(QFileInfo(app.icon_path))
+            pixmap = extract_file_icon(path, 36, 2.0) if path else None
+            if (pixmap is None or pixmap.isNull()) and path:
+                icon = QIcon(path) if path.lower().endswith(".ico") else self.icon_provider.icon(QFileInfo(path))
                 if not icon.isNull():
-                    pixmap = icon.pixmap(36, 36)
+                    raw = icon.pixmap(72, 72)
+                    if not raw.isNull():
+                        pixmap = raw.scaled(72, 72, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                        pixmap.setDevicePixelRatio(2.0)
             self.icon_cache[key] = pixmap if pixmap and not pixmap.isNull() else letter_avatar(app.name)
         return self.icon_cache[key]
 
@@ -1072,7 +1397,7 @@ class MainWindow(QMainWindow):
         return self._pending_updates()
 
     def is_busy(self) -> bool:
-        return bool(self.scanning or self.active_jobs or uninstalls_running())
+        return bool(self.scanning or self.active_jobs or uninstalls_running() or self._details_busy)
 
     def show_and_raise(self):
         """Bring the window to the front, also from the tray or from a second launch."""
@@ -1092,7 +1417,7 @@ class MainWindow(QMainWindow):
     def _confirm_leave(self) -> bool:
         """True when nothing is running, or the user agrees to leave it. The question is asked once: a close that
         was confirmed is followed by a quit that must not ask again."""
-        if self._leave_ok or not (self.active_jobs or uninstalls_running()):
+        if self._leave_ok or not (self.active_jobs or uninstalls_running() or self._details_busy):
             return True
         box = QMessageBox(self)
         box.setWindowTitle("Upstream")
@@ -1129,9 +1454,21 @@ class MainWindow(QMainWindow):
         pending = self._pending_updates()
         self.cancel_all_btn.setEnabled(bool(self.active_jobs))
         self.all_btn.setEnabled(bool(pending) and not self.scanning)
-        self._all_texts = self._update_all_texts([self.statuses[u] for u in pending])
+        self.review_btn.setEnabled(bool(pending) and not self.scanning)
+        pending_statuses = [self.statuses[u] for u in pending if u in self.statuses]
+        sec_n = sum(1 for s in pending_statuses if any(getattr(b, "kind", "") == "security" for b in (s.badges or ())))
+        eol_n = sum(1 for s in pending_statuses if any(getattr(b, "kind", "") == "eol" for b in (s.badges or ())))
+        health = []
+        if sec_n:
+            health.append(trn("{n} security fix", "{n} security fixes", sec_n))
+        if eol_n:
+            health.append(tr("{n} end of life", n=num(eol_n)))
+        self.health_label.setText(" · ".join(health))
+        self.health_label.setVisible(bool(health))
+        self._all_texts = self._update_all_texts(pending_statuses)
         self._fit_header()
         self.export_btn.setEnabled(bool(self.statuses))
+        self._sync_queue_strip()
 
         if self._stale:
             self._set_subtitle(self._checking_text())
@@ -1152,10 +1489,12 @@ class MainWindow(QMainWindow):
         if gh:  # until the next check builds the client, the token state is unknown
             parts.append(tr("GitHub with token") if gh.token else tr("GitHub without token (60 requests/hour)"))
         text = " · ".join(parts)
-        if gh and gh.remaining:
+        if gh and gh.remaining is not None:
             text += tr(" · {n} requests left", n=num(gh.remaining))
         self.footer.setText(text)
         self._update_banner(pending)
+        if self.inspector.isVisible():
+            self._render_inspector()
 
     @staticmethod
     def _download_size(statuses: list[AppStatus]) -> tuple[int, bool]:
@@ -1217,6 +1556,9 @@ class MainWindow(QMainWindow):
         if key == "discover":
             self.stack.setCurrentWidget(self.discover_page)
             return
+        if key == "startup":
+            self.stack.setCurrentWidget(self._startup_page())
+            return
         if key == "history":
             self.stack.setCurrentWidget(self._history_page())
             return
@@ -1230,8 +1572,11 @@ class MainWindow(QMainWindow):
                 self.stack.setCurrentWidget(self.updates_page if key == "updates" else lw)
                 return
         if not self.statuses:
-            title, text = tr("Checking your apps…"), tr(
-                "The first check takes a little longer: each app's official source is found once and remembered.")
+            if self._scan_error and not self.scanning:
+                title, text = tr("Check failed"), self._scan_error
+            else:
+                title, text = tr("Checking your apps…"), tr(
+                    "The first check takes a little longer: each app's official source is found once and remembered.")
         elif self.search.text().strip():
             title, text = tr("Nothing matches"), ""
         elif key == "updates":
@@ -1331,6 +1676,51 @@ class MainWindow(QMainWindow):
         if fmt:
             self.export_flow(fmt, uids)
 
+    def import_list_flow(self):
+        """Load an exported upstream-apps or winget JSON file and queue missing apps."""
+        folder = self.settings.get("export_dir") or ""
+        path, _ = QFileDialog.getOpenFileName(self, tr("Import list…"), folder, "JSON (*.json)")
+        if not path:
+            return
+        try:
+            items = importer.load_import_file(Path(path), list(self.statuses.values()))
+        except (OSError, ValueError) as e:
+            self._inform(tr("Couldn't read the file: {error}", error=str(e)), warning=True)
+            return
+        dialog = ImportDialog(items, self)
+        if dialog.exec() != QDialog.Accepted or not dialog.chosen:
+            return
+        self.show_tab("discover")
+        for entry in dialog.chosen:
+            pkg = discover.Package(entry.winget_id, entry.name or entry.winget_id, entry.version or "", "")
+            self._on_discover_install(pkg)
+
+    def export_rules_flow(self, parent=None):
+        folder = self.settings.get("export_dir") or ""
+        start = str(Path(folder) / "upstream-rules.json") if folder and os.path.isdir(folder) else "upstream-rules.json"
+        path, _ = QFileDialog.getSaveFileName(parent or self, tr("Export…"), start, "JSON (*.json)")
+        if not path:
+            return
+        try:
+            count = importer.export_rules(self.settings, Path(path))
+        except (OSError, ValueError) as e:
+            self._inform(tr("Couldn't save the list: {error}", error=str(e)), warning=True)
+            return
+        self._inform(trn("Exported {n} rule", "Exported {n} rules", count))
+
+    def import_rules_flow(self, parent=None):
+        folder = self.settings.get("export_dir") or ""
+        path, _ = QFileDialog.getOpenFileName(parent or self, tr("Import…"), folder, "JSON (*.json)")
+        if not path:
+            return
+        try:
+            count = importer.import_rules(self.settings, Path(path))
+        except (OSError, ValueError) as e:
+            self._inform(tr("Couldn't read the file: {error}", error=str(e)), warning=True)
+            return
+        self.populate()
+        self._inform(trn("Imported {n} rule", "Imported {n} rules", count))
+
     def _choose_format(self) -> str | None:
         menu = QMenu(self)
         actions = {menu.addAction(tr(export.FORMAT_LABELS[fmt])): fmt for fmt in export.FORMATS}
@@ -1366,7 +1756,11 @@ class MainWindow(QMainWindow):
         if upd.source == "site" and not upd.download_url and not s.fallbacks:
             QDesktopServices.openUrl(QUrl(upd.page_url))
             return False
+        if not self.active_jobs:
+            self._batch_total = 0
+            self._batch_done = 0
         self.active_jobs.add(uid)
+        self._batch_total += 1
         token = self.cancels[uid] = CancelToken()
         if bulk:
             self.bulk_jobs.add(uid)
@@ -1377,12 +1771,55 @@ class MainWindow(QMainWindow):
         self._update_counts()
         return True
 
+    def review_and_update_all(self):
+        """Open the pre-flight review sheet before queueing 'Update all'."""
+        pending = [self.statuses[u] for u in self._pending_updates()
+                   if u in self.statuses and not (self.statuses[u].update.source == "site"
+                                                  and not self.statuses[u].update.download_url
+                                                  and not self.statuses[u].fallbacks)]
+        if not pending:
+            return
+        dialog = PreflightDialog(pending, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        for uid in dialog.selected_uids:
+            self.request_update(uid, bulk=True)
+
     def update_all(self):
+        now = time.time()
+        candidates = []
         for uid in self._pending_updates():
             s = self.statuses[uid]
             if s.update.source == "site" and not s.update.download_url and not s.fallbacks:
                 continue
-            self.request_update(uid, bulk=True)
+            held = getattr(s.update, "held_until", 0) or 0
+            has_sec = any(getattr(b, "kind", "") == "security" for b in (s.badges or ()))
+            if held > now and not has_sec:
+                continue
+            candidates.append(s)
+        candidates.sort(key=lambda s: (1 if elevation.needs_admin(s) else 0))
+        for s in candidates:
+            self.request_update(s.uid, bulk=True)
+
+    def _sync_queue_strip(self, active_text: str = "", pct: int = -1):
+        if not self.active_jobs:
+            self.queue_strip.hide()
+            return
+        done = min(self._batch_done + 1, max(1, self._batch_total))
+        total = max(done, self._batch_total, len(self.active_jobs))
+        current_name = active_text
+        if not current_name:
+            uid = next(iter(self.taken), None) or next(iter(self.active_jobs), None)
+            s = self._status_of(uid) if uid else None
+            current_name = s.app.name if s else ""
+        self.queue_label.set_full_text(tr("Running {done} of {total} · {name}",
+                                          done=num(done), total=num(total), name=current_name))
+        if pct >= 0:
+            self.queue_bar.setRange(0, 100)
+            self.queue_bar.setValue(pct)
+        else:
+            self.queue_bar.setRange(0, 0)
+        self.queue_strip.show()
 
     def cancel_job(self, uid: str):
         """Take a queued update out of the queue, or tell the running one to stop."""
@@ -1497,6 +1934,9 @@ class MainWindow(QMainWindow):
         if token is None or token.is_set:
             return  # finished, or being cancelled: a late message must not bring the bar back
         self._set_state(uid, ("progress", template, values, pct))
+        s = self._status_of(uid)
+        phase = render(template, values)
+        self._sync_queue_strip(f"{s.app.name} — {phase}" if s else phase, pct)
 
     def _ask_from_worker(self, token: CancelToken, question: Question) -> bool:
         """Runs on an update's worker thread: show the question in the window and wait for the reply."""
@@ -1529,6 +1969,7 @@ class MainWindow(QMainWindow):
         s = self._status_of(uid)
         before = (s.app.version, s.update) if s else None   # the success below clears the offer
         self.active_jobs.discard(uid)
+        self._batch_done += 1
         token = self.cancels.pop(uid, None)
         self.bulk_jobs.discard(uid)
         auto = uid in self.auto_jobs
@@ -1702,7 +2143,11 @@ class MainWindow(QMainWindow):
         elif key == "repo" and s.repo:
             QDesktopServices.openUrl(QUrl(f"https://github.com/{s.repo}"))
         elif key == "folder":
-            os.startfile(s.app.install_location)
+            try:
+                os.startfile(s.app.install_location)
+            except OSError as e:
+                log.warning("Could not open folder %s: %s", s.app.install_location, e)
+                self._inform(tr("Couldn't open the folder: {error}", error=str(e)), warning=True)
         elif key == "skip" and s.update:
             self.settings.skip_version(ident, s.update.version)
             self.populate()
@@ -1731,8 +2176,11 @@ class MainWindow(QMainWindow):
         elif key == "auto":
             self.toggle_auto_update(s)
 
+    def _test_source(self, app, candidate: dict) -> tuple[bool, str, dict]:
+        return scan_store.test_source(app, candidate, self.settings, self.scanner.cache)
+
     def edit_source(self, s: AppStatus):
-        dialog = SourceDialog(s, self.settings.override(s.app.ident), self)
+        dialog = SourceDialog(s, self.settings.override(s.app.ident), self, test_fn=self._test_source)
         if dialog.exec() != QDialog.Accepted:
             return
         self.settings.set_override(s.app.ident, dialog.result_value or None)
@@ -1742,7 +2190,13 @@ class MainWindow(QMainWindow):
     def show_details(self, s: AppStatus):
         dialog = DetailsDialog(s, self, icon=self._icon_for(s.app), updates_running=self.is_busy)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
+        if hasattr(dialog, "busy_changed"):
+            dialog.busy_changed.connect(self._on_details_busy)
         dialog.show()
+
+    def _on_details_busy(self, busy: bool):
+        self._details_busy = max(0, self._details_busy + (1 if busy else -1))
+        self._update_counts()
 
     def toggle_auto_update(self, s: AppStatus):
         ident = s.app.ident
@@ -1911,20 +2365,23 @@ class MainWindow(QMainWindow):
 
     def _recheck(self, s: AppStatus):
         # A recheck replaces the row's state: for an update that is queued or running that would drop its Cancel control.
-        if self.scanning or s.uid in self.active_jobs:
+        if self.scanning or s.uid in self.active_jobs or s.uid in self._rechecking:
             return
+        self._rechecking.add(s.uid)
         self._set_state(s.uid, ("progress", "Rechecking", {}, -1))
+        copy_status = dataclasses.replace(s, fallbacks=list(s.fallbacks), badges=list(s.badges))
 
         def work():
             try:
-                self.scanner.recheck(s)
+                self.scanner.recheck(copy_status)
             except Exception:
                 log.exception("recheck failed")
-            self.bus.recheck_finished.emit(s)
+            self.bus.recheck_finished.emit(copy_status)
 
         threading.Thread(target=work, daemon=True).start()
 
     def _on_recheck_finished(self, s: AppStatus):
+        self._rechecking.discard(s.uid)
         if s.uid not in self.removed:
             self.statuses[s.uid] = s
         if s.uid not in self.active_jobs:       # an update queued while the recheck ran owns the row's state now

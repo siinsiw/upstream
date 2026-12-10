@@ -39,6 +39,8 @@ HANDOVER_ATTEMPTS = 10          # while the first one is still opening its chann
 HANDOVER_RETRY_MS = 100
 MAX_CLIENTS = 16
 QT_REPEATS = 3                  # an identical Qt message is logged this often, then summarised once
+MAX_FAULT_BYTES = 1024 * 1024   # cap how much of a native fault dump is read into memory
+_QT_MAX_KEYS = 256
 
 _ERROR_ALREADY_EXISTS = 183
 _ERROR_INVALID_PARAMETER = 87
@@ -47,13 +49,22 @@ _WAIT_OBJECT_0 = 0
 _ACTIVATE, _PING = b"upstream-activate\n", b"upstream-ping\n"
 _SEEN = ".reported.txt"       # a report the user has been told about
 
+
+class _ThreadFlag(threading.local):
+    active: bool = False
+
+    def __bool__(self) -> bool:
+        return self.active
+
+
 _mutex = 0                      # handle of the named mutex that makes this process "the" instance
 _server = None                  # QLocalServer the other launches talk to
 _fault_file = None
 _installed = False
-_reporting = False
+_reporting = _ThreadFlag()
 _qt_handler = None
 _qt_counts: dict[str, int] = {}
+_qt_lock = threading.Lock()
 
 
 # -- single instance ---------------------------------------------------------
@@ -62,12 +73,30 @@ def _k32():
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateMutexW.restype = wintypes.HANDLE
     k.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.GetProcessTimes.restype = wintypes.BOOL
+    k.GetProcessTimes.argtypes = (wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4)
     k.OpenProcess.restype = wintypes.HANDLE
     k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     k.WaitForSingleObject.restype = wintypes.DWORD
     k.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     k.CloseHandle.argtypes = (wintypes.HANDLE,)
     return k
+
+
+@functools.lru_cache(maxsize=1)
+def _process_start_time() -> float:
+    """Unix timestamp when this process started, used to tell a reused-PID fault file from our own."""
+    try:
+        k = _k32()
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if k.GetProcessTimes(k.GetCurrentProcess(), ctypes.byref(created), ctypes.byref(exited),
+                             ctypes.byref(kernel), ctypes.byref(user)):
+            ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+            return ticks / 1e7 - 11644473600.0
+    except Exception:
+        pass
+    return time.time()
 
 
 def instance_name() -> str:
@@ -259,7 +288,7 @@ def wait_for_exit(pid: int, timeout: float = 15.0) -> bool:
     if not handle:
         return ctypes.get_last_error() == _ERROR_INVALID_PARAMETER
     try:
-        return k.WaitForSingleObject(handle, int(timeout * 1000)) == _WAIT_OBJECT_0
+        return k.WaitForSingleObject(handle, int(max(timeout, 0) * 1000)) == _WAIT_OBJECT_0
     finally:
         k.CloseHandle(handle)
 
@@ -269,8 +298,12 @@ def crash_dir() -> Path:
     return DATA_DIR / "crashes"
 
 
-_USER_DIR = re.compile(r"([\\/]+Users[\\/]+)([^\\/:*?\"<>|\r\n]+)", re.IGNORECASE)
+_USER_DIR = re.compile(
+    r"""([\\/]+Users[\\/]+)(?:[^\\/:*?"<>|\r\n',;()\[\]]+(?=[\\/])|[^\s\\/:*?"<>|\r\n',;()\[\]]+(?<!\.))""",
+    re.IGNORECASE,
+)
 _TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
+_URL_CREDS = re.compile(r"((?:https?|socks[45]h?)://)([^/\s@]+)(@)", re.IGNORECASE)
 
 
 def _user_names() -> list[str]:
@@ -283,10 +316,11 @@ def _user_names() -> list[str]:
 
 
 def scrub(text: str) -> str:
-    """The Windows user name out of every path, and no access token that slipped into a message."""
+    """The Windows user name out of every path, and no access token or proxy password that slipped into a message."""
     text = _USER_DIR.sub(r"\1<user>", text)
     for name in _user_names():     # a profile outside C:\Users
-        text = re.sub(rf"(?<=[\\/]){re.escape(name)}(?=[\\/])", "<user>", text, flags=re.IGNORECASE)
+        text = re.sub(rf"(?<=[\\/]){re.escape(name)}(?=$|[\\/\s'\",;()\[\]])", "<user>", text, flags=re.IGNORECASE)
+    text = _URL_CREDS.sub(r"\1<credentials>\3", text)
     return _TOKEN.sub("<token>", text)
 
 
@@ -355,10 +389,9 @@ def _event_loop_running() -> bool:
 def _on_exception(exc_type, exc, tb, thread: str = "") -> None:
     """An exception nobody caught. Raised from a slot or a worker thread the program carries on, so that goes
     to the log only; one that leaves the program (no event loop running) also gets a report to show next time."""
-    global _reporting
-    if _reporting or issubclass(exc_type, KeyboardInterrupt):
+    if _reporting.active or issubclass(exc_type, KeyboardInterrupt):
         return
-    _reporting = True
+    _reporting.active = True
     try:
         text = "".join(traceback.format_exception(exc_type, exc, tb))
         if thread or _event_loop_running():
@@ -369,22 +402,43 @@ def _on_exception(exc_type, exc, tb, thread: str = "") -> None:
     except Exception:
         pass
     finally:
-        _reporting = False
+        _reporting.active = False
 
 
 def _log_qt(level: int, message: str) -> None:
-    seen = _qt_counts.get(message, 0) + 1
-    if message in _qt_counts or len(_qt_counts) < 256:
+    with _qt_lock:
+        seen = _qt_counts.pop(message, 0) + 1
+        if len(_qt_counts) >= _QT_MAX_KEYS:
+            _qt_counts.pop(next(iter(_qt_counts)), None)
         _qt_counts[message] = seen
     if seen <= QT_REPEATS:
-        logging.getLogger("upstream.qt").log(level, "%s", message)
+        text = message
     elif seen == QT_REPEATS + 1:
-        logging.getLogger("upstream.qt").log(level, "%s (repeated; further copies are not logged)", message)
+        text = f"{message} (repeated; further copies are not logged)"
+    else:
+        return
+    qt_log = logging.getLogger("upstream.qt")
+    qt_log.propagate = False
+    if not qt_log.handlers:
+        qt_log.addHandler(logging.NullHandler())
+    qt_log.log(level, "%s", text)
+    parent = logging.getLogger("upstream")
+    record = qt_log.makeRecord(qt_log.name, level, "(qt)", 0, "%s", (text,), None)
+    for handler in list(parent.handlers):
+        if isinstance(handler, logging.FileHandler) and level >= handler.level:
+            try:
+                handler.handle(record)
+            except Exception:
+                pass
 
 
 def _install_qt_handler() -> None:
     global _qt_handler
     from PySide6.QtCore import QtMsgType, qInstallMessageHandler
+    qt_log = logging.getLogger("upstream.qt")
+    qt_log.propagate = False
+    if not qt_log.handlers:
+        qt_log.addHandler(logging.NullHandler())
     levels = {QtMsgType.QtWarningMsg: logging.WARNING, QtMsgType.QtCriticalMsg: logging.ERROR,
               QtMsgType.QtFatalMsg: logging.CRITICAL}
 
@@ -452,23 +506,67 @@ def _enable_faulthandler() -> None:
     atexit.register(_close_fault_file)
 
 
-def _adopt_fault_files() -> None:
-    """Reports for the hard crashes of earlier runs. Done before this run logs anything, so the log tail
-    is still the crashed run's. A file another running instance holds open cannot be removed and is left."""
-    own = f"fault-{os.getpid()}.log"
-    for path in sorted(crash_dir().glob("fault-*.log")):
-        if path.name == own:
+def _claim_fault_file(path: Path) -> Path | None:
+    """Rename `path` away from `fault-*.log` before creating a report so a live process holding it open
+    fails here and a later unlink failure can never generate duplicate crash reports."""
+    base = path.with_suffix(".adopted")
+    for n in range(100):
+        target = base if n == 0 else path.with_name(f"{path.stem}_{n}.adopted")
+        if target.exists():
             continue
         try:
-            dump = path.read_text("utf-8", errors="replace").strip()
+            path.rename(target)
+            return target
+        except FileExistsError:
+            continue
+        except OSError:
+            return None
+    return None
+
+
+def _adopt_fault_files() -> None:
+    """Reports for the hard crashes of earlier runs. Done before this run logs anything, so the log tail
+    is still the crashed run's. A file another running instance holds open cannot be renamed and is left."""
+    folder = crash_dir()
+    for stale in sorted(folder.glob("fault-*.adopted")):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    own = f"fault-{os.getpid()}.log"
+    started = _process_start_time()
+    for path in sorted(folder.glob("fault-*.log")):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if path.name == own:
+            # Skip our own active fault file, but still adopt a stale dump left by an earlier crashed process
+            # whose PID Windows later reused for us.
+            if _fault_file is not None or st.st_mtime >= started:
+                continue
+        claimed = _claim_fault_file(path)
+        if claimed is None:
+            continue
+        try:
+            with open(claimed, "rb") as fh:
+                raw = fh.read(MAX_FAULT_BYTES)
+            dump = raw.decode("utf-8", errors="replace").strip()
             if dump:
                 pid = re.search(r"-(\d+)\.log$", path.name)
                 saved = write_report("Upstream crashed hard (a fault inside Qt or Python, not a Python error). "
                                      "Recovered at the next start, so the versions below are from that start.",
-                                     dump, path.stat().st_mtime, int(pid.group(1)) if pid else None)
+                                     dump, st.st_mtime, int(pid.group(1)) if pid else None)
                 if saved is None:
-                    continue        # keep the dump for the next try
-            path.unlink()
+                    try:
+                        claimed.rename(path)        # keep the dump for the next try
+                    except OSError:
+                        pass
+                    continue
+            try:
+                claimed.unlink()
+            except OSError:
+                pass
         except OSError:
             continue
 

@@ -146,6 +146,22 @@ class WingetTest(unittest.TestCase):
         self.assertEqual(out.kind, "already_installed")
         self.assertNotEqual(out.template, "{error}")
 
+    def test_passthrough_win32_msi_and_hresult_codes(self):
+        for code, expect in (
+            (3010, "restart"), (1641, "restart"), (0x80070BC2, "restart"), (0x80070669, "restart"),
+            (1618, "busy"), (0x80070652, "busy"),
+            (1223, "cancelled"), (1602, "cancelled"), (0x800704C7, "cancelled"), (0x80070642, "cancelled"),
+            (112, "disk_full"), (0x80070070, "disk_full"),
+        ):
+            with self.subTest(code=hex(code)):
+                self.assertEqual(self.kind(code, "Starting package install..."), expect)
+
+    def test_benign_status_line_preserves_numeric_exit_code(self):
+        for line in ("Starting package install...", "Successfully verified installer hash", "Downloading https://x"):
+            out = classify_winget(0x8A150108, line)
+            self.assertEqual((out.kind, out.template, out.values),
+                             ("failed", "winget exited with {code}", {"code": "0x8A150108"}))
+
 
 class TranslationTest(unittest.TestCase):
     def templates(self):
@@ -329,7 +345,7 @@ class BusyRetryTest(unittest.TestCase):
         codes = [1618, 1618, 0]
         installs = []
 
-        def install(path, kind, scope, plan, cancel):
+        def install(path, kind, scope, plan, cancel, timeout_min=None):
             installs.append(path)
             return codes.pop(0)
 

@@ -15,6 +15,8 @@ from typing import NamedTuple
 
 # A dotted number, optionally followed by one '-N' or '_N' build part (17.11-1).
 _DOTTED = re.compile(r"\d+(?:\.\d+)+(?:[-_]\d+(?![.\w]))?")
+# A dashed/underscored calendar date, optionally with dotted or dashed suffixes (2024-03-14.1, 2024-03-14-12-55).
+_DATE = re.compile(r"(?<!\d)(?:199\d|20\d\d|2100)[-_]\d{1,2}[-_]\d{1,2}(?:[._-]\d+)*")
 _SINGLE = re.compile(r"\d+(?:[_-]\d+)*")
 # Resource files write file versions as '5, 1, 2, 0'. A lone '1,5' could be a decimal, so it takes two commas.
 _COMMA_PARTS = re.compile(r"\d+(?:\s*,\s*\d+){2,}")
@@ -24,6 +26,9 @@ _ATTACHED_LETTER = re.compile(r"([a-z])(?:(\d+)|(?![a-z0-9]))", re.I)
 _WORD_OR_NUMBER = re.compile(r"[a-z]+|\d+")
 _STAGES = {"dev": 0, "snapshot": 0, "nightly": 0, "canary": 0, "alpha": 1, "beta": 2, "preview": 3, "pre": 3,
            "insider": 3, "insiders": 3, "rc": 4}
+_SPACE_STAGE = re.compile(
+    r"^\s+\(?(alpha|beta|rc|pre|preview|nightly|dev|canary|insiders?|snapshot)\b(?:\s*[._-]?\s*(\d+))?"
+)
 _SHORT_STAGES = {"a": 1, "b": 2, "c": 4}   # 3.13.0a1, 3.13.0b2, 3.13.0c1 (PEP 440)
 _RELEASE = (0,)
 
@@ -42,7 +47,11 @@ def _normalise(text: str) -> str:
 
 
 def _core(text: str):
-    return _DOTTED.search(text) or _SINGLE.search(text)
+    date_m = _DATE.search(text)
+    dotted_m = _DOTTED.search(text)
+    if date_m and (dotted_m is None or date_m.start() <= dotted_m.start()):
+        return date_m
+    return dotted_m or _SINGLE.search(text)
 
 
 def _tail(rest: str, parts: int) -> tuple:
@@ -57,13 +66,25 @@ def _tail(rest: str, parts: int) -> tuple:
             return (-1, _SHORT_STAGES[letter], 0)
         elif parts >= 3:
             return (1, letter)
-    tokens = _WORD_OR_NUMBER.findall(rest)
-    if tokens and tokens[0] in ("a", "b"):   # 1.2.3-b, 1.2.3_a2
-        return (-1, _SHORT_STAGES[tokens[0]], int(tokens[1]) if len(tokens) > 1 and tokens[1].isdigit() else 0)
-    for i, token in enumerate(tokens):
-        if token in _STAGES:
-            following = tokens[i + 1] if i + 1 < len(tokens) else ""
-            return (-1, _STAGES[token], int(following) if following.isdigit() else 0)
+    if rest and not rest[0].isspace():
+        # Only inspect the suffix attached directly to the version (e.g. "-beta.1", "_a2", "-windows-rc1"),
+        # not prose release titles separated by spaces ("v2.0.0 - Added image preview").
+        head = rest.split(None, 1)[0]
+        tokens = _WORD_OR_NUMBER.findall(head)
+        if tokens and tokens[0] in ("a", "b") and (len(tokens) == 1 or tokens[1].isdigit()):   # 1.2.3-b, 1.2.3_a2
+            return (-1, _SHORT_STAGES[tokens[0]], int(tokens[1]) if len(tokens) > 1 and tokens[1].isdigit() else 0)
+        for i, token in enumerate(tokens):
+            if token in _STAGES:
+                following = tokens[i + 1] if i + 1 < len(tokens) else ""
+                if not following and i == len(tokens) - 1:
+                    after = re.match(r"^\s+(\d+)(?![a-z])", rest[len(head):])
+                    following = after.group(1) if after else ""
+                return (-1, _STAGES[token], int(following) if following.isdigit() else 0)
+    else:
+        space_stage = _SPACE_STAGE.match(rest)
+        if space_stage:
+            stage, num = space_stage.groups()
+            return (-1, _STAGES[stage], int(num) if num else 0)
     return _RELEASE
 
 
@@ -88,7 +109,7 @@ def _parse(text: str | None) -> _Parsed | None:
 
 def _scheme(nums: tuple[int, ...]) -> str:
     first = nums[0]
-    if len(nums) > 1 and 1990 <= first <= 2100:
+    if 1990 <= first <= 2100:
         return "date"
     if len(nums) == 1 and first >= 1000:
         return "build"

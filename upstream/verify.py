@@ -110,8 +110,10 @@ def _newest(entries: list[InstalledApp]) -> InstalledApp | None:
     return best
 
 
-def _inspect(app: InstalledApp, before: Snapshot) -> tuple[str, InstalledApp | None, InstalledApp | None]:
-    """How the app list changed: (kind, the entry carrying the version to report, the old entry if still listed)."""
+def _inspect(app: InstalledApp, before: Snapshot, downgrade_to: str = "") -> tuple[str, InstalledApp | None, InstalledApp | None]:
+    """How the app list changed: (kind, the entry carrying the version to report, the old entry if still listed).
+    When `downgrade_to` is set (a rollback), the registry showing that exact version counts as installed even
+    when the installer registered it under a new key (such as an MSI rollback changing ProductCode)."""
     family = _family(app)
     known = {entry.reg_key for entry in before.entries} | {app.reg_key}
     old = next((entry for entry in family if entry.reg_key == app.reg_key), None)
@@ -122,6 +124,15 @@ def _inspect(app: InstalledApp, before: Snapshot) -> tuple[str, InstalledApp | N
         return "installed", fresh, None
     if fresh:
         return "side_by_side", fresh, old
+    if downgrade_to and not same_version(app.version, downgrade_to):
+        if old and same_version(old.version, downgrade_to):
+            return "installed", old, old
+        rolled = next((entry for entry in family
+                       if entry.reg_key not in known and same_version(entry.version, downgrade_to)), None)
+        if rolled and old is None:
+            return "installed", rolled, None
+        if rolled:
+            return "side_by_side", rolled, old
     if old:
         return "unchanged", old, old
     return "unknown", None, None
@@ -130,11 +141,7 @@ def _inspect(app: InstalledApp, before: Snapshot) -> tuple[str, InstalledApp | N
 def _inspect_for(app: InstalledApp, before: Snapshot, downgrade_to: str):
     """`_inspect`, except that for a rollback the registry showing exactly the version asked for counts as installed
     (the version went down, so nothing is newer than before)."""
-    kind, entry, old = _inspect(app, before)
-    if (downgrade_to and kind == "unchanged" and entry is not None and same_version(entry.version, downgrade_to)
-            and not same_version(app.version, downgrade_to)):
-        return "installed", entry, old
-    return kind, entry, old
+    return _inspect(app, before, downgrade_to)
 
 
 def _restart_flag_is_new(before: Snapshot) -> bool:
@@ -167,9 +174,10 @@ def check(app: InstalledApp, before: Snapshot, outcome: Outcome, expected_versio
     if kind == "side_by_side":
         return Verdict(kind, version, "Installed {version}, but the old copy of {name} is still there",
                        {"version": version, "name": app.name})
-    # 3010 / 1641 are enough on their own. A new flag is only believed when the version really changed, and not
-    # when the installer merely reported the app as already there: otherwise a failed install would pass as "restart".
-    if outcome.restart or (kind != "unchanged" and not outcome.present and _restart_flag_is_new(before)):
+    # 3010 / 1641 are enough on their own. A new pending-restart flag is only believed when the registry
+    # confirmed the new version ("installed"), never on "unknown" or "unchanged" (unrelated Windows activity
+    # frequently touches PendingFileRenameOperations).
+    if outcome.restart or (kind == "installed" and not outcome.present and _restart_flag_is_new(before)):
         return Verdict("restart", version, "Restart Windows to finish installing {version}", {"version": version})
     if kind == "unchanged":
         return Verdict(kind, entry.version, "Installer finished, but Windows still reports {version}",

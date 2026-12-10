@@ -87,11 +87,26 @@ def installed_kind(app: InstalledApp) -> str:
     return registry or sniffed
 
 
+_NESTED_UNINSTALL_DIRS = frozenset({"uninstall", "uninstaller", "bin", "setup"})
+
+
 def _install_folder(app: InstalledApp) -> str:
     """The folder the app lives in, only when it is certain: an existing folder that belongs to one app
     (not Program Files itself, a drive root...) and holds the app's uninstaller or icon."""
     program = _uninstaller(app)
-    folder = folder_path(app.install_location or (os.path.dirname(program) if program else "")).rstrip("\\/")
+    if app.install_location:
+        folder = folder_path(app.install_location).rstrip("\\/")
+    elif program:
+        folder = folder_path(os.path.dirname(program)).rstrip("\\/")
+        if os.path.basename(folder).lower() in _NESTED_UNINSTALL_DIRS:
+            parent = folder_path(os.path.dirname(folder)).rstrip("\\/")
+            if (parent and os.path.isdir(parent) and not guard.protected_path(parent)
+                    and app.icon_path and guard.inside(guard.normalize(app.icon_path), guard.normalize(parent))):
+                folder = parent
+            else:
+                return ""
+    else:
+        return ""
     if not folder or not os.path.isdir(folder) or guard.protected_path(folder):
         return ""
     if app.install_location:

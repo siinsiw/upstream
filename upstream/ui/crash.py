@@ -8,6 +8,7 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout
 
 from ..i18n import tr
+from .theme import apply_window_chrome
 from .widgets import ElidedLabel
 
 MAX_BYTES = 1_000_000   # a report is a few KB; a runaway file must not freeze the dialog
@@ -68,6 +69,10 @@ class CrashReportDialog(QDialog):
         self._copied.setInterval(COPIED_FOR_MS)
         self._copied.timeout.connect(lambda: self.copy_btn.setText(tr("Copy report")))
         self.dismiss_btn.setFocus()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_window_chrome(self)
 
     def _read(self) -> str:
         try:

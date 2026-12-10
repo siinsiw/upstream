@@ -13,4 +13,8 @@ FA: dict[str, str] = {
         "نصب‌کنندهٔ برنامهٔ {name} حالت بی‌صدا ندارد و بدون حضور تو به‌روز نمی‌شود. خودت از فهرست به‌روزش کن.",
     "winget was still preparing the download after {minutes} minutes, so Upstream stopped it. Nothing was installed.":
         "پس از {minutes} دقیقه هنوز winget در حال آماده‌سازی دانلود بود و Upstream آن را متوقف کرد. چیزی نصب نشد.",
+    "The installer file changed after verification; nothing was installed.":
+        "فایل نصب‌کننده پس از بررسی تغییر کرد؛ چیزی نصب نشد.",
+    "Downloading · {done} / {total} · {speed}": "در حال دانلود · {done} / {total} · {speed}",
+    "Downloading · {done} / {total}": "در حال دانلود · {done} / {total}",
 }

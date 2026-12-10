@@ -135,6 +135,121 @@ class PipelineTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(tried, [])
 
+    def test_security_and_inplace_refusals_never_fall_back_to_winget(self):
+        cases = {
+            "trust block": dict(
+                signature=("Valid", "Mallory Ltd"),
+                decision=mock.Mock(action="block", template="Blocked: {name}", values={"name": "Demo"}),
+            ),
+            "authenticode hash mismatch": dict(signature=("HashMismatch", "Demo Inc")),
+            "inplace refusal": dict(refuse=("Would install a second copy of {name}", {"name": "Demo"})),
+        }
+        for label, extra in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "demo.exe"
+                path.write_bytes(b"MZ")
+                status = make_status()
+                status.fallbacks = [Update("winget", "2.0", "Demo.Demo")]
+                winget_called = []
+                plan = mock.Mock(warnings=[], refuse=extra.get("refuse"), extra_args="")
+                decision = extra.get("decision") or mock.Mock(action="allow")
+                sig = extra.get("signature", ("Valid", "Demo Inc"))
+                with mock.patch.object(updater.net, "preflight"), \
+                     mock.patch.object(updater.net, "download", lambda *a, **k: path), \
+                     mock.patch.object(updater.installer, "signature", lambda p: sig), \
+                     mock.patch.object(updater.installer, "detect", lambda p, h=None: "msi"), \
+                     mock.patch.object(updater.trust, "evaluate", lambda *a, **k: decision), \
+                     mock.patch.object(updater.inplace, "plan", lambda *a: plan), \
+                     mock.patch.object(updater.Updater, "_winget", lambda *a: winget_called.append("winget")):
+                    ok, _, _, _ = updater.Updater().run(status, lambda *a, **k: None, UpdateContext())
+                self.assertFalse(ok)
+                self.assertEqual(winget_called, [], label)
+
+    def test_download_hash_mismatch_and_disk_full_never_fall_back_to_winget(self):
+        for err in (
+            updater.net.HashMismatchError("The download's SHA-256 doesn't match the hash GitHub published; nothing was installed."),
+            updater.net.DiskFullError("Not enough free disk space to download this update."),
+        ):
+            with self.subTest(type(err).__name__):
+                status = make_status()
+                status.fallbacks = [Update("winget", "2.0", "Demo.Demo")]
+                winget_called = []
+                with mock.patch.object(updater.net, "preflight"), \
+                     mock.patch.object(updater.net, "download", side_effect=err), \
+                     mock.patch.object(updater.Updater, "_winget", lambda *a: winget_called.append("winget")):
+                    ok, template, _, _ = updater.Updater().run(status, lambda *a, **k: None, UpdateContext())
+                self.assertFalse(ok)
+                self.assertEqual(template, err.template)
+                self.assertEqual(winget_called, [])
+
+    def test_toctou_file_swap_before_install_is_caught_and_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "demo.exe"
+            path.write_bytes(b"MZ-original")
+            status = make_status()
+            status.fallbacks = [Update("winget", "2.0", "Demo.Demo")]
+            installed, winget_called = [], []
+
+            def tamper_during_close(ctx, app, progress):
+                path.write_bytes(b"MZ-swapped-payload")
+
+            plan = mock.Mock(warnings=[], refuse=None, extra_args="")
+            with mock.patch.object(updater.net, "preflight"), \
+                 mock.patch.object(updater.net, "download", lambda *a, **k: path), \
+                 mock.patch.object(updater.installer, "signature", lambda p: ("Valid", "Demo Inc")), \
+                 mock.patch.object(updater.installer, "detect", lambda p, h=None: "msi"), \
+                 mock.patch.object(updater.trust, "evaluate", lambda *a, **k: mock.Mock(action="allow")), \
+                 mock.patch.object(updater.inplace, "plan", lambda *a: plan), \
+                 mock.patch.object(updater.running, "close_for_update", tamper_during_close), \
+                 mock.patch.object(updater.installer, "install", lambda *a, **k: installed.append(1) or 0), \
+                 mock.patch.object(updater.Updater, "_winget", lambda *a: winget_called.append("winget")):
+                ok, template, _, _ = updater.Updater().run(status, lambda *a, **k: None, UpdateContext())
+            self.assertFalse(ok)
+            self.assertEqual(template, "The installer file changed after verification; nothing was installed.")
+            self.assertEqual(installed, [])
+            self.assertEqual(winget_called, [])
+
+    def test_direct_install_passes_timeout_from_ctx_settings(self):
+        seen = []
+
+        def fake_install(*a, **k):
+            seen.append(k.get("timeout_min"))
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "demo.exe"
+            path.write_bytes(b"MZ")
+            plan = mock.Mock(warnings=[], refuse=None, extra_args="")
+            with mock.patch.object(updater.net, "preflight"), \
+                 mock.patch.object(updater.net, "download", lambda *a, **k: path), \
+                 mock.patch.object(updater.installer, "signature", lambda p: ("Valid", "Demo Inc")), \
+                 mock.patch.object(updater.installer, "detect", lambda p, h=None: "msi"), \
+                 mock.patch.object(updater.trust, "evaluate", lambda *a, **k: mock.Mock(action="allow")), \
+                 mock.patch.object(updater.inplace, "plan", lambda *a: plan), \
+                 mock.patch.object(updater.running, "close_for_update"), \
+                 mock.patch.object(updater.verify, "snapshot", lambda app: object()), \
+                 mock.patch.object(updater.verify, "check", lambda *a, **k: INSTALLED), \
+                 mock.patch.object(updater.trust, "remember"), \
+                 mock.patch.object(updater.installer, "install", fake_install):
+                updater.Updater().run(make_status(), lambda *a, **k: None, UpdateContext({"install_timeout_min": 17}))
+        self.assertEqual(seen, [17])
+
+    def test_direct_download_reports_bytes_and_speed_progress(self):
+        events = []
+
+        def fake_download(url, name, on_progress, sha, cancel=None, expected_size=0):
+            on_progress(512 * 1024, 1024 * 1024, speed_bps=2 * 1024 * 1024)
+            raise Cancelled("Cancelled.")
+
+        with mock.patch.object(updater.net, "preflight"), \
+             mock.patch.object(updater.net, "download", fake_download):
+            updater.Updater().run(make_status(), lambda tmpl, pct, **v: events.append((tmpl, pct, v)), UpdateContext())
+        self.assertEqual(events[-1][0], "Downloading · {done} / {total} · {speed}")
+        self.assertEqual(events[-1][1], 50)
+        self.assertEqual(events[-1][2]["done_bytes"], 512 * 1024)
+        self.assertEqual(events[-1][2]["total_bytes"], 1024 * 1024)
+        self.assertEqual(events[-1][2]["speed_bps"], 2 * 1024 * 1024)
+
 
 class UnattendedTest(unittest.TestCase):
     """UpdateContext(auto=True): an update nobody is watching must never open a window or wait for an answer."""
@@ -552,6 +667,84 @@ class PathHandlingTest(unittest.TestCase):
             with self.assertRaises(InstallError) as raised:
                 installer._add_appx(Path("app.msix"), None, None)
         self.assertEqual(raised.exception.template, "Couldn't install the MSIX package.")
+
+    def test_add_appx_drains_large_stderr_without_deadlocking(self):
+        code = "import sys; sys.stderr.write('E' * 65536 + '\\n'); sys.exit(1)"
+        real_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            return real_popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              text=True, encoding="utf-8", errors="replace")
+
+        with mock.patch.object(installer.subprocess, "Popen", fake_popen):
+            with self.assertRaises(InstallError) as raised:
+                installer._add_appx(Path("app.msix"), None, 10)
+        self.assertEqual(len(raised.exception.values["error"]), 65536)
+
+
+class InstallerHardeningTest(unittest.TestCase):
+    def test_common_name_anchors_cn_attribute(self):
+        self.assertEqual(installer.common_name("OU=FakeCN=Evil, CN=Real Corp, O=Real"), "Real Corp")
+        self.assertEqual(installer.common_name('CN="Dropbox, Inc.", O=Dropbox'), "Dropbox, Inc.")
+        self.assertEqual(installer.common_name("C=US,CN=Compact"), "Compact")
+
+    def test_detect_validates_magic_bytes_and_blocks_exe_to_msi_msix_coercion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_msi = root / "bad.msi"
+            fake_msi.write_bytes(b"<html>not an msi</html>")
+            with self.assertRaises(InstallError):
+                installer.detect(fake_msi)
+
+            good_msi = root / "good.msi"
+            good_msi.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 32)
+            self.assertEqual(installer.detect(good_msi), "msi")
+
+            fake_msix = root / "bad.msix"
+            fake_msix.write_bytes(b"<html>not a zip</html>")
+            with self.assertRaises(InstallError):
+                installer.detect(fake_msix)
+
+            good_msix = root / "good.msix"
+            good_msix.write_bytes(b"PK\x03\x04" + b"\0" * 32)
+            self.assertEqual(installer.detect(good_msix), "msix")
+
+            plain_exe = root / "setup.exe"
+            plain_exe.write_bytes(b"MZ" + b"\0" * 64)
+            for bad_hint in ("msi", "wix", "msix", "appx"):
+                self.assertEqual(installer.detect(plain_exe, bad_hint), "exe", bad_hint)
+            self.assertEqual(installer.detect(plain_exe, "inno"), "inno")
+
+    def test_shell_run_sets_flag_no_ui_and_initializes_com(self):
+        seen_mask = []
+
+        def fake_exec(ptr):
+            seen_mask.append(ptr._obj.fMask)
+            return False
+
+        shell32 = mock.Mock(ShellExecuteExW=fake_exec)
+        ole32 = mock.Mock(CoInitializeEx=mock.Mock(return_value=0), CoUninitialize=mock.Mock())
+        with mock.patch.object(installer, "_shell32", shell32), \
+             mock.patch.object(installer, "_ole32", ole32), \
+             mock.patch.object(installer.ctypes, "get_last_error", return_value=1223):
+            with self.assertRaises(Cancelled):
+                installer._shell_run("setup.exe", "/S")
+        self.assertTrue(seen_mask[0] & installer._SEE_MASK_FLAG_NO_UI)
+        ole32.CoInitializeEx.assert_called_once_with(None, 2)
+        ole32.CoUninitialize.assert_called_once()
+
+    def test_native_signature_verifies_valid_and_tampered_pe(self):
+        py_exe = Path(sys.executable)
+        status, signer = installer._native_signature(py_exe) or ("", "")
+        if status != "Valid":
+            self.skipTest("python.exe does not have a valid embedded Authenticode signature")
+        self.assertTrue(signer)
+        with tempfile.TemporaryDirectory() as tmp:
+            tampered = Path(tmp) / "tampered.exe"
+            data = bytearray(py_exe.read_bytes())
+            data[len(data) // 2] ^= 0xFF
+            tampered.write_bytes(data)
+            self.assertEqual(installer._native_signature(tampered)[0], "HashMismatch")
 
 
 if __name__ == "__main__":

@@ -19,9 +19,12 @@ from dataclasses import dataclass
 
 from . import guard, inventory
 from .errors import Cancelled
+from .i18n import N_
 from .inventory import InstalledApp, folder_path
 
 log = logging.getLogger("upstream.running")
+
+RUNNING_REFUSAL = N_("Update cancelled: {name} is still running.")
 
 GRACE_SECONDS = 10.0     # how long the app gets to close itself after WM_CLOSE
 KILL_SECONDS = 3.0       # how long TerminateProcess gets to show
@@ -33,10 +36,17 @@ _TH32CS_SNAPPROCESS = 0x2
 _PROCESS_TERMINATE = 0x1
 _QUERY_LIMITED = 0x1000
 _STILL_ACTIVE = 259
+_ERROR_ACCESS_DENIED = 5
 _WM_CLOSE = 0x10
 _GW_OWNER = 4
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
 _PROGRAM_IN_COMMAND = re.compile(r'^\s*(?:"([^"]+)"|(.+?\.exe)(?=\s|$))', re.I)
+# System helper windows created by Windows IME, GDI+ and OLE inside app processes; sending WM_CLOSE to them
+# does not close the app and can hang or destabilise the process.
+_SYSTEM_WINDOW_CLASSES = frozenset({
+    "msctfime ui", "ime", "default ime", "gdi+ hook window class", "gdi+ hook window", "olemainthreadwndclass",
+})
+_SYSTEM_WINDOW_TITLES = frozenset({"msctfime ui", "default ime", "gdi+ hook window"})
 
 
 class _ProcessEntry(ctypes.Structure):
@@ -72,6 +82,8 @@ _declare(_u32, "EnumWindows", wintypes.BOOL, _ENUMPROC, wintypes.LPARAM)
 _declare(_u32, "GetWindowThreadProcessId", wintypes.DWORD, wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
 _declare(_u32, "GetWindow", wintypes.HWND, wintypes.HWND, wintypes.UINT)
 _declare(_u32, "IsWindowVisible", wintypes.BOOL, wintypes.HWND)
+_declare(_u32, "GetClassNameW", ctypes.c_int, wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+_declare(_u32, "GetWindowTextW", ctypes.c_int, wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 _declare(_u32, "PostMessageW", wintypes.BOOL, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
 
@@ -307,12 +319,14 @@ def find_running(app: InstalledApp) -> list[RunningProcess]:
 def _open_same(proc: RunningProcess, access: int = 0):
     """A handle on the very process find_running() saw, or None once it has exited or the pid belongs to another
     program. Holding the handle keeps Windows from reusing the pid meanwhile."""
+    ctypes.set_last_error(0)
     handle = _k32.OpenProcess(access | _QUERY_LIMITED, False, proc.pid)
     if not handle:
         return None
     path, started = _describe(handle)
     if path.lower() != proc.path.lower() or (proc.started and started != proc.started):
         _k32.CloseHandle(handle)
+        ctypes.set_last_error(0)
         return None
     return handle
 
@@ -330,15 +344,27 @@ def _alive(proc: RunningProcess) -> bool:
 
 # --- closing -----------------------------------------------------------------------
 
+def _is_system_window(hwnd) -> bool:
+    """True for Windows IME, GDI+ and OLE helper windows that should never receive WM_CLOSE."""
+    buf = ctypes.create_unicode_buffer(256)
+    n = _u32.GetClassNameW(hwnd, buf, len(buf))
+    if n > 0 and buf.value[:n].lower() in _SYSTEM_WINDOW_CLASSES:
+        return True
+    n = _u32.GetWindowTextW(hwnd, buf, len(buf))
+    if n > 0 and buf.value[:n].lower() in _SYSTEM_WINDOW_TITLES:
+        return True
+    return False
+
+
 def _top_windows(pids: set[int]) -> dict[int, list[tuple[int, bool]]]:
     """(window, visible) of the unowned top-level windows per pid. Owned windows are dialogs: a WM_CLOSE sent
-    to a 'Save changes?' box would answer it for the user."""
+    to a 'Save changes?' box would answer it for the user. IME/GDI/OLE system helper windows are skipped."""
     found: dict[int, list[tuple[int, bool]]] = {}
 
     def visit(hwnd, _):
         pid = wintypes.DWORD()
         _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value in pids and not _u32.GetWindow(hwnd, _GW_OWNER):
+        if pid.value in pids and not _u32.GetWindow(hwnd, _GW_OWNER) and not _is_system_window(hwnd):
             found.setdefault(pid.value, []).append((hwnd, bool(_u32.IsWindowVisible(hwnd))))
         return True
 
@@ -361,18 +387,29 @@ def _post_close(procs: list[RunningProcess]) -> int:
             _k32.CloseHandle(handle)
 
 
-def _terminate(procs: list[RunningProcess]):
+def _terminate(procs: list[RunningProcess]) -> list[RunningProcess]:
+    """Force-terminate `procs`. Returns the subset that failed with ERROR_ACCESS_DENIED (e.g. elevated)."""
+    denied: list[RunningProcess] = []
     for proc in procs:
         handle = _open_same(proc, _PROCESS_TERMINATE)
         if not handle:
+            err = ctypes.get_last_error()
+            if err == _ERROR_ACCESS_DENIED:
+                log.warning("access denied opening %s (pid %s) to terminate: process may be running as administrator",
+                            proc.name, proc.pid)
+                denied.append(proc)
             continue
         try:
             if _k32.TerminateProcess(handle, 1):
                 log.info("terminated %s (pid %s)", proc.name, proc.pid)
             else:
-                log.warning("could not terminate %s (pid %s): error %s", proc.name, proc.pid, ctypes.get_last_error())
+                err = ctypes.get_last_error()
+                log.warning("could not terminate %s (pid %s): error %s", proc.name, proc.pid, err)
+                if err == _ERROR_ACCESS_DENIED:
+                    denied.append(proc)
         finally:
             _k32.CloseHandle(handle)
+    return denied
 
 
 def _wait_gone(ctx, procs: list[RunningProcess], seconds: float) -> list[RunningProcess]:
@@ -407,12 +444,18 @@ def close_for_update(ctx, app: InstalledApp, progress) -> None:
     if ctx.auto:
         # Nobody is watching: closing the user's open app could lose their work (whatever close_apps_policy says),
         # and installing over it would fail or leave files half replaced. The next check tries again.
-        raise Cancelled("Update cancelled: {name} is still running.", name=app.name)
-    if policy != "auto" and not ctx.ask(
-            "{name} is running. Close it to update?", yes="Close it", no="Cancel update",
-            detail="These will be closed: {processes}. Unsaved changes in them may be lost.",
-            name=app.name, processes=_names(procs)):
-        raise Cancelled("Update cancelled: {name} is still running.", name=app.name)
+        raise Cancelled(RUNNING_REFUSAL, name=app.name)
+    if policy != "auto":
+        if not ctx.ask(
+                "{name} is running. Close it to update?", yes="Close it", no="Cancel update",
+                detail="These will be closed: {processes}. Unsaved changes in them may be lost.",
+                name=app.name, processes=_names(procs)):
+            raise Cancelled(RUNNING_REFUSAL, name=app.name)
+        ctx.cancel.check()
+        # Re-scan after blocking on the dialog: the user may have closed the app or new helpers may have spawned.
+        procs = find_running(app)
+        if not procs:
+            return
 
     progress("Closing {name}…", -1, name=app.name)
     ctx.cancel.check()
@@ -424,8 +467,18 @@ def close_for_update(ctx, app: InstalledApp, progress) -> None:
     if not ctx.ask("{name} did not close. Force it to close?", yes="Force close", no="Cancel update", danger=True,
                    detail="Still open: {processes}. Anything you haven't saved will be lost.",
                    name=app.name, processes=_names(left)):
-        raise Cancelled("Update cancelled: {name} is still running.", name=app.name)
+        raise Cancelled(RUNNING_REFUSAL, name=app.name)
     ctx.cancel.check()
-    _terminate(left)
+    still_running = {(p.pid, p.started) for p in find_running(app)}
+    left = [p for p in left if (p.pid, p.started) in still_running]
+    if not left:
+        return
+    denied = _terminate(left)
     if _wait_gone(ctx, left, KILL_SECONDS):
-        raise Cancelled("Update cancelled: {name} is still running.", name=app.name)
+        if isinstance(denied, list) and denied:
+            raise Cancelled(
+                N_("Update cancelled: {name} is running as administrator and couldn't be closed. "
+                   "Close it yourself and try again."),
+                name=app.name,
+            )
+        raise Cancelled(RUNNING_REFUSAL, name=app.name)

@@ -13,7 +13,7 @@ $work = Join-Path $env:TEMP "upstream-build"
 Push-Location $PSScriptRoot
 try {
     New-Item -ItemType Directory -Force assets | Out-Null
-    & $py -c "from PySide6.QtWidgets import QApplication; from upstream.ui.theme import app_icon; a = QApplication([]); app_icon().pixmap(256, 256).save('assets/upstream.ico')"
+    & $py -c "from PySide6.QtWidgets import QApplication; from upstream.ui.theme import save_app_ico; a = QApplication([]); save_app_ico('assets/upstream.ico')"
     & $py -m PyInstaller --noconfirm --windowed --name Upstream --icon (Resolve-Path assets\upstream.ico) `
         --distpath $Dest --workpath $work --specpath $work main.py
     if ($LASTEXITCODE) { throw "PyInstaller failed" }

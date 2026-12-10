@@ -311,6 +311,22 @@ class FolderPlanTest(unittest.TestCase):
     def test_folder_comes_from_the_uninstaller_when_the_key_has_none(self):
         self.assertEqual(self.plan("inno", install_location="").extra_args, f'/DIR="{self.folder}"')
 
+    def test_nested_uninstaller_subfolders_are_skipped_or_resolved_to_confirmed_parent(self):
+        for sub in ("uninstall", "uninstaller", "bin", "setup"):
+            nested = touch(self.folder / sub / "unins000.exe")
+            with self.subTest(sub=sub):
+                # Without a confirming icon in the parent, refuse uncertain nested folders.
+                self.assertEqual(
+                    self.plan("inno", install_location="", uninstall_string=f'"{nested}"', icon_path="").extra_args,
+                    "",
+                )
+                # With an icon confirming the parent folder, use the parent instead of the nested folder.
+                icon = touch(self.folder / "demo.exe")
+                self.assertEqual(
+                    self.plan("inno", install_location="", uninstall_string=f'"{nested}"', icon_path=str(icon)).extra_args,
+                    f'/DIR="{self.folder}"',
+                )
+
     def test_icon_inside_the_folder_is_enough(self):
         elsewhere = touch(self.root / "elsewhere" / "unins000.exe")
         icon = touch(self.folder / "demo.exe")

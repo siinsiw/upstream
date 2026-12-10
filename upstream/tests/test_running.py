@@ -299,6 +299,58 @@ class FlowTest(unittest.TestCase):
         self.assertTrue(text.startswith("p00.exe, p01.exe") and text.endswith(", …"))
         self.assertEqual(running._names(many[:1] * 3), "p00.exe")
 
+    def test_running_refusal_is_exported(self):
+        self.assertEqual(running.RUNNING_REFUSAL, "Update cancelled: {name} is still running.")
+
+    def test_rescans_after_ask_dialog_and_skips_close_if_user_closed_app(self):
+        ctx, asker = make_ctx("ask", True)
+        scans = iter([self.procs, []])
+        post = mock.Mock(return_value=1)
+        with self.patched(find_running=lambda app: next(scans), _post_close=post):
+            running.close_for_update(ctx, self.app, self.progress)
+        self.assertEqual(len(asker.questions), 1)
+        post.assert_not_called()
+
+    def test_access_denied_on_terminate_reports_administrator_message(self):
+        ctx, _ = make_ctx("auto", True)
+        with self.patched(_wait_gone=lambda ctx, procs, seconds: self.procs[:1],
+                          _terminate=lambda procs: procs[:1]):
+            with self.assertRaises(Cancelled) as raised:
+                running.close_for_update(ctx, self.app, self.progress)
+        self.assertEqual(
+            raised.exception.template,
+            "Update cancelled: {name} is running as administrator and couldn't be closed. Close it yourself and try again.",
+        )
+
+    def test_terminate_detects_access_denied_and_logs(self):
+        proc = self.procs[0]
+        with mock.patch.object(running, "_open_same", return_value=None), \
+             mock.patch.object(running.ctypes, "get_last_error", return_value=running._ERROR_ACCESS_DENIED), \
+             self.assertLogs("upstream.running", "WARNING"):
+            denied = running._terminate([proc])
+        self.assertEqual(denied, [proc])
+
+    def test_system_helper_windows_are_filtered_from_wm_close(self):
+        for cls, title, skip in (
+            ("MSCTFIME UI", "MSCTFIME UI", True),
+            ("IME", "Default IME", True),
+            ("GDI+ Hook Window Class", "GDI+ Hook Window", True),
+            ("OleMainThreadWndClass", "", True),
+            ("UpstreamTestWindow", "Upstream test window", False),
+        ):
+            def fake_cls(hwnd, buf, size, _c=cls):
+                buf.value = _c
+                return len(_c)
+
+            def fake_title(hwnd, buf, size, _t=title):
+                buf.value = _t
+                return len(_t)
+
+            with self.subTest(cls=cls, title=title), \
+                 mock.patch.object(running._u32, "GetClassNameW", fake_cls), \
+                 mock.patch.object(running._u32, "GetWindowTextW", fake_title):
+                self.assertEqual(running._is_system_window(1), skip)
+
 
 class RootsTest(unittest.TestCase):
     """Which folders count as 'the app's own'. Reads real folder locations; touches no process."""

@@ -11,4 +11,6 @@ FA: dict[str, str] = {
         "هنوز باز است: {processes}. هر چیزی که ذخیره نکرده باشی از بین می‌رود.",
     "Force close": "به‌زور ببند",
     "Update cancelled: {name} is still running.": "به‌روزرسانی لغو شد: برنامهٔ {name} هنوز در حال اجراست.",
+    "Update cancelled: {name} is running as administrator and couldn't be closed. Close it yourself and try again.":
+        "به‌روزرسانی لغو شد: برنامهٔ {name} با دسترسی مدیر در حال اجراست و بسته نشد. خودت آن را ببند و دوباره امتحان کن.",
 }

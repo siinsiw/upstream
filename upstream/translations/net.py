@@ -30,4 +30,12 @@ FA: dict[str, str] = {
         "به‌روزرسانی نشد: شارژ باتری {percent}٪ است و رایانه به برق وصل نیست.",
     "Not updated: battery saver is on and the PC is not plugged in.":
         "به‌روزرسانی نشد: حالت صرفه‌جویی باتری روشن است و رایانه به برق وصل نیست.",
+    "Not enough free disk space to download this update.":
+        "فضای خالی دیسک برای دانلود این به‌روزرسانی کافی نیست.",
+    "Download was blocked by the server (possible region block). Try turning on a VPN and retrying.":
+        "سرور جلوی دانلود را گرفت (احتمالاً محدودیت منطقه‌ای). VPN را روشن کن و دوباره امتحان کن.",
+    "Couldn't restart the download after a partial file mismatch.":
+        "پس از ناهماهنگی فایل ناقص، شروع دوبارهٔ دانلود ممکن نشد.",
+    "The local proxy ({proxy}) isn't running — check your VPN or proxy settings.":
+        "پروکسی محلی ({proxy}) در حال اجرا نیست — تنظیمات VPN یا پروکسی را بررسی کن.",
 }

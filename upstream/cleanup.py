@@ -34,6 +34,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 import winreg
@@ -346,11 +347,14 @@ def _copy_tree(src: str, dst: str) -> None:
     os.makedirs(_long(dst))
     with os.scandir(_long(src)) as entries:
         for entry in entries:
+            st = entry.stat(follow_symlinks=False)
+            if _is_reparse(st):
+                raise _Refuse(T_LINK_INSIDE)
             target = os.path.join(dst, entry.name)
-            if entry.is_dir(follow_symlinks=False):
+            if stat.S_ISDIR(st.st_mode):
                 _copy_tree(entry.path, target)
             else:
-                shutil.copy2(entry.path, _long(target))
+                shutil.copy2(_long(entry.path), _long(target), follow_symlinks=False)
 
 
 def _unlink(path: str) -> None:
@@ -364,18 +368,26 @@ def _unlink(path: str) -> None:
 def _remove_tree(path: str) -> None:
     def clear(func, target, exc):
         if isinstance(exc, PermissionError) and func in (os.unlink, os.remove, os.rmdir):
-            os.chmod(target, stat.S_IWRITE)
-            func(target)
+            os.chmod(_long(target), stat.S_IWRITE)
+            func(_long(target))
         else:
             raise exc
 
-    shutil.rmtree(_long(path), onexc=clear)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(_long(path), onexc=clear)
+    else:
+        shutil.rmtree(_long(path), onerror=lambda func, target, info: clear(func, target, info[1]))
 
 
 def _move(src: str, dst: str, is_dir: bool) -> None:
     """Move across a volume boundary too: copy, check, then delete the original. A failure to delete a
     copied file leaves the original untouched and the copy removed; for a folder that lost only part of its
     files the copy is kept (_Partial)."""
+    top = os.lstat(_long(src))
+    if _is_reparse(top):    # swapped for a link since the check
+        raise _Refuse(leftovers.R_LINK)
+    if is_dir:
+        _tree_stats(src)    # refuse any interior junction or symlink before even a same-volume rename
     os.makedirs(_long(os.path.dirname(dst)), exist_ok=True)
     try:
         _rename(src, dst)
@@ -387,13 +399,13 @@ def _move(src: str, dst: str, is_dir: bool) -> None:
     if _is_reparse(top):    # swapped for a link since the check: copying would follow it
         raise _Refuse(leftovers.R_LINK)
     files, size = _tree_stats(src) if is_dir else (1, top.st_size)
-    if size + _SPARE_BYTES > shutil.disk_usage(os.path.dirname(dst)).free:
+    if size + _SPARE_BYTES > shutil.disk_usage(_long(os.path.dirname(dst))).free:
         raise _Refuse(T_NO_SPACE)
     try:
         if is_dir:
             _copy_tree(src, dst)
         else:
-            shutil.copy2(_long(src), _long(dst))
+            shutil.copy2(_long(src), _long(dst), follow_symlinks=False)
         if (_tree_stats(dst) if is_dir else (1, os.lstat(_long(dst)).st_size)) != (files, size):
             raise OSError("the copy is not the same size as the original")
     except OSError as e:
@@ -445,7 +457,7 @@ def _check_path(item: Leftover, path: str, others: list[tuple[str, str]] | None)
         st = os.lstat(_long(path))
     except FileNotFoundError:
         raise _Gone from None
-    if _is_reparse(st) or guard.normalize(os.path.realpath(path)) != norm:
+    if _is_reparse(st) or guard.normalize(os.path.realpath(_long(path))) != norm:
         raise _Refuse(leftovers.R_LINK)
     if stat.S_ISDIR(st.st_mode) != (item.kind == "folder"):
         raise _Refuse(T_CHANGED)
@@ -456,10 +468,13 @@ def _check_path(item: Leftover, path: str, others: list[tuple[str, str]] | None)
 
 def _remove_path(item: Leftover, session: _Session, others, admin: bool) -> int:
     path = os.path.normpath(item.location)
-    _check_path(item, path, others)
+    try:
+        _check_path(item, path, others)
+    except OSError as e:
+        raise _map_oserror(e, admin, _machine_wide(item)) from None
     is_dir = item.kind == "folder"
     dest = _backup_dest(session.dir, path)
-    if os.path.lexists(dest):
+    if os.path.lexists(_long(str(dest))):
         raise _Refuse(T_BACKUP_FAILED, error="the backup place is taken")
     entry = session.add({"kind": item.kind, "location": path, "backup": dest.relative_to(session.dir).as_posix(),
                          "reason": item.reason, "reason_values": item.reason_values, "status": "pending", "bytes": 0})
@@ -467,6 +482,7 @@ def _remove_path(item: Leftover, session: _Session, others, admin: bool) -> int:
         _move(path, str(dest), is_dir)
     except _Partial:
         entry["status"] = "partial"
+        entry["bytes"] = item.size if item.size is not None else (leftovers._measure(_long(str(dest)))[0] or 0)
         session.save()
         raise _Refuse(T_PARTIAL) from None
     except _Refuse:
@@ -481,7 +497,7 @@ def _remove_path(item: Leftover, session: _Session, others, admin: bool) -> int:
         session.drop(entry)
         session.prune(dest.parent)
         raise _map_oserror(e, admin, _machine_wide(item)) from None
-    size = item.size if item.size is not None else (leftovers._measure(str(dest))[0] or 0)
+    size = item.size if item.size is not None else (leftovers._measure(_long(str(dest)))[0] or 0)
     entry["status"], entry["bytes"] = "removed", size
     session.save()
     return size
@@ -528,6 +544,10 @@ def _reg_import(file: Path) -> None:
         raise OSError(_proc_error(r))
 
 
+_REG_SZ_START = re.compile(r'^\s*(?:"(?:[^"\\]|\\.)*"|@)\s*=\s*"')
+_REG_HIVE_LINE = re.compile(r"^\[\s*-?\s*hk", re.I)
+
+
 def _reg_file_inside(file: Path, location: str) -> bool:
     """Every key a .reg file would write lies at or below `location`, so importing it cannot touch anything else."""
     names = {"HKCU": "HKEY_CURRENT_USER", "HKLM": "HKEY_LOCAL_MACHINE"}
@@ -538,13 +558,41 @@ def _reg_file_inside(file: Path, location: str) -> bool:
     except (OSError, UnicodeError):
         return False
     keys = []
-    for line in text.splitlines():
-        line = line.strip()     # reg.exe also reads a header after spaces or a tab, and ignores a comment behind it
-        if line.startswith("["):
-            if not line.endswith("]"):
+    in_quote = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()     # reg.exe also reads a header after spaces or a tab, and ignores a comment behind it
+        if not in_quote:
+            if line.startswith(";"):
+                continue
+            if line.startswith("["):
+                if not line.endswith("]"):
+                    return False
+                keys.append(line[1:-1].lower())
+                continue
+            m = _REG_SZ_START.match(raw_line)
+            if not m:
+                continue
+            in_quote = True
+            scan = raw_line[m.end():]
+        else:
+            # reg.exe import is line-oriented: a [HKEY_...] line even inside a multi-line REG_SZ would start
+            # a real section header, whereas benign [Section] text inside a string cannot switch hives.
+            if _REG_HIVE_LINE.match(line):
                 return False
-            keys.append(line[1:-1].lower())
-    return bool(keys) and all(k == top or k.startswith(top + "\\") for k in keys)
+            scan = raw_line
+        escaped = False
+        for idx, ch in enumerate(scan):
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = False
+                rest = scan[idx + 1:].strip()
+                if rest and not rest.startswith(";"):
+                    return False
+                break
+    return not in_quote and bool(keys) and all(k == top or k.startswith(top + "\\") for k in keys)
 
 
 def _delete_key_tree(hive: int, sub: str, depth: int = 0, gone: list | None = None) -> None:
@@ -707,11 +755,15 @@ def _remove_key(item: Leftover, session: _Session, admin: bool, others, baseline
     except OSError as e:
         if gone:    # children are already deleted: the export is the only copy of them, so it stays
             entry["status"] = "partial"
+            try:
+                entry["bytes"] = dest.stat().st_size
+            except OSError:
+                pass
             session.save()
             raise _Refuse(T_KEY_PARTIAL, error=_error_text(e)) from None
         session.drop(entry)
         dest.unlink(missing_ok=True)
-        raise _map_oserror(e, admin) from None
+        raise _map_oserror(e, admin, _machine_wide(item)) from None
     entry["status"], entry["bytes"] = "removed", dest.stat().st_size
     session.save()
     return 0
@@ -761,6 +813,8 @@ def _remove_value(item: Leftover, session: _Session, admin: bool, others, baseli
         value = _read_value(hive, sub, name)
     except FileNotFoundError:
         raise _Gone from None
+    except OSError as e:
+        raise _map_oserror(e, admin, _machine_wide(item)) from None
     _recheck(item, others, baseline, value)
     entry = session.add({"kind": "regvalue", "location": item.location, "reason": item.reason,
                          "reason_values": item.reason_values, "value": value, "status": "pending", "bytes": 0})
@@ -769,7 +823,7 @@ def _remove_value(item: Leftover, session: _Session, admin: bool, others, baseli
             winreg.DeleteValue(handle, name)
     except OSError as e:
         session.drop(entry)
-        raise _map_oserror(e, admin) from None
+        raise _map_oserror(e, admin, _machine_wide(item)) from None
     entry["status"] = "removed"
     session.save()
     return 0
@@ -813,13 +867,35 @@ def _installed_apps() -> list | None:
         return None
 
 
-def _other_roots(apps) -> list[tuple[str, str]]:
+def _uninstall_location(reg_key: str) -> str:
+    view, _, sub = reg_key.partition("\\")
+    if view in leftovers._VIEWS and sub:
+        hive, path = leftovers._VIEWS[view]
+        return f"{hive}\\{path}\\{sub}".lower()
+    return ""
+
+
+def _other_roots(apps, excluding: set[str] | None = None) -> list[tuple[str, str]]:
     """(normalized folder, name) of the installed apps with a folder of their own."""
-    roots = []
+    from .inventory import still_listed
+    roots: list[tuple[str, str]] = []
+    seen: set[str] = set()
     for app in apps:
-        folder = leftovers._clean(app.install_location)
-        if folder and not guard.protected_path(folder):
-            roots.append((guard.normalize(folder), app.name))
+        if excluding and _uninstall_location(app.reg_key) in excluding:
+            continue
+        if app.product_code and not still_listed(app):
+            continue
+        raws = [app.install_location, getattr(app, "inno_app_path", ""),
+                *leftovers._folders_of(getattr(app, "uninstall_string", ""),
+                                       getattr(app, "quiet_uninstall_string", ""),
+                                       getattr(app, "icon_path", ""))]
+        for folder in map(leftovers._clean, raws):
+            if not folder or guard.protected_path(folder):
+                continue
+            norm = guard.normalize(folder)
+            if norm not in seen:
+                seen.add(norm)
+                roots.append((norm, app.name))
     return roots
 
 
@@ -862,8 +938,10 @@ def run(items: list[Leftover], app_name: str, progress, cancel=None, *, apps: li
     if not todo:
         return result
     with _lock:
+        removing_keys = {i.location.lower() for i in todo
+                         if i.kind == "regkey" and i.confidence != leftovers.PROTECTED}
         known = _installed_apps() if apps is None else apps
-        others = None if known is None else _other_roots(known)
+        others = None if known is None else _other_roots(known, removing_keys)
         admin = is_admin()
         session = _Session(app_name)
         wanted = restore_point
@@ -982,11 +1060,15 @@ def _restore_path(entry: dict, folder: Path) -> str | None:
         if entry.get("status") == "pending":    # the move never happened
             return None
         raise _Refuse(R_MISSING)
-    is_dir = source.is_dir() and not source.is_symlink()
+    src_st = os.lstat(_long(str(source)))
+    if _is_reparse(src_st):
+        raise _Refuse(leftovers.R_LINK)
+    is_dir = stat.S_ISDIR(src_st.st_mode)
     if not os.path.lexists(_long(original)):
         _move(str(source), original, is_dir)
         return None
-    if not is_dir or not os.path.isdir(_long(original)):
+    orig_st = os.lstat(_long(original))
+    if not is_dir or _is_reparse(orig_st) or not stat.S_ISDIR(orig_st.st_mode):
         return R_EXISTS
     return R_SOME_EXIST if _merge(str(source), original) else None
 
@@ -994,15 +1076,21 @@ def _restore_path(entry: dict, folder: Path) -> str | None:
 def _merge(src: str, dst: str) -> int:
     """Move what is missing from the backup folder into the existing one; returns how many entries stayed."""
     left = 0
-    for entry in os.scandir(_long(src)):
-        target = os.path.join(dst, entry.name)
-        is_dir = entry.is_dir(follow_symlinks=False)
-        if not os.path.lexists(_long(target)):
-            _move(entry.path, target, is_dir)
-        elif is_dir and os.path.isdir(_long(target)) and not _is_reparse(os.lstat(_long(target))):
-            left += _merge(entry.path, target)
-        else:
-            left += 1
+    with os.scandir(_long(src)) as entries:
+        for entry in entries:
+            st = entry.stat(follow_symlinks=False)
+            if _is_reparse(st):
+                raise _Refuse(T_LINK_INSIDE)
+            target = os.path.join(dst, entry.name)
+            is_dir = stat.S_ISDIR(st.st_mode)
+            if not os.path.lexists(_long(target)):
+                _move(entry.path, target, is_dir)
+            else:
+                dst_st = os.lstat(_long(target))
+                if is_dir and not _is_reparse(dst_st) and stat.S_ISDIR(dst_st.st_mode):
+                    left += _merge(entry.path, target)
+                else:
+                    left += 1
     try:
         os.rmdir(_long(src))
     except OSError:
@@ -1066,6 +1154,7 @@ def restore(backup_id: str, progress=None) -> RestoreResult:
             try:
                 if entry["kind"] == "service":
                     entry["status"] = "manual"
+                    _write_json(folder / MANIFEST, data)
                     result.failed.append((where, R_SERVICE, {}))
                     continue
                 if entry["kind"] in _PATH_KINDS:
@@ -1088,6 +1177,7 @@ def restore(backup_id: str, progress=None) -> RestoreResult:
                 result.failed.append((where, left, {}))
                 continue
             entry["status"] = "restored"
+            _write_json(folder / MANIFEST, data)
             result.restored += 1
         result.remaining = sum(1 for e in data["items"] if e.get("status") in _LIVE)
         if result.remaining or any(e.get("status") == "manual" for e in data["items"]):    # a service's export stays

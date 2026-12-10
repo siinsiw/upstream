@@ -263,9 +263,9 @@ class WindowCase(unittest.TestCase):
 class TabsTest(WindowCase):
     def test_the_tabs_and_their_counts(self):
         win = self.make([make_status("Alpha"), make_status("Beta", new=None)])
-        self.assertEqual(list(win.tab_buttons), ["updates", "all", "discover", "history", "ignored"])
+        self.assertEqual(list(win.tab_buttons), ["updates", "all", "startup", "discover", "history", "ignored"])
         self.assertEqual([b.text() for b in win.tab_buttons.values()],
-                         ["Updates  1", "All apps  2", "Discover", "History", "Ignored"])
+                         ["Updates  1", "All apps  2", "Startup", "Discover", "History", "Ignored"])
 
     def test_last_tab_is_restored_without_a_write_and_saved_when_the_user_switches(self):
         win = self.make(last_tab="all")
@@ -283,7 +283,7 @@ class TabsTest(WindowCase):
 
     def test_the_search_box_belongs_to_the_list_tabs_only(self):
         win = self.make()
-        for key, shown in (("updates", True), ("all", True), ("discover", False), ("history", False), ("ignored", True)):
+        for key, shown in (("updates", True), ("all", True), ("startup", False), ("discover", False), ("history", False), ("ignored", True)):
             win.show_tab(key)
             self.assertEqual(not win.search.isHidden(), shown, key)
 
@@ -1281,8 +1281,8 @@ class ExportTest(WindowCase):
         self.assertNotIn("export_dir", self.settings.values)
 
     def test_the_header_menu_offers_every_format(self):
-        labels = [a.text() for a in self.win.export_menu.actions()]
-        self.assertEqual(labels, [i18n.tr(export.FORMAT_LABELS[f]) for f in export.FORMATS])
+        labels = [a.text() for a in self.win.export_menu.actions() if not a.isSeparator()]
+        self.assertEqual(labels, [i18n.tr(export.FORMAT_LABELS[f]) for f in export.FORMATS] + [i18n.tr("Import list…")])
         with self.dialog(self.target):
             self.win.export_menu.actions()[0].trigger()
         self.assertTrue(self.target.exists())
@@ -1857,8 +1857,8 @@ class LanguageAndLayoutTest(WindowCase):
         self.assertEqual(win.banner_btn.text(), i18n.FA["Restart as administrator"])
         self.assertIn(i18n.num(1), win.tab_buttons["updates"].text())
         self.assertNotIn("1", win.tab_buttons["updates"].text())
-        self.assertEqual([a.text() for a in win.export_menu.actions()],
-                         [i18n.FA[export.FORMAT_LABELS[f]] for f in export.FORMATS])
+        self.assertEqual([a.text() for a in win.export_menu.actions() if not a.isSeparator()],
+                         [i18n.FA[export.FORMAT_LABELS[f]] for f in export.FORMATS] + [i18n.FA["Import list…"]])
         apply_language(self.app, "en")
         win.retranslate()
         self.assertEqual(win.tab_buttons["discover"].text(), "Discover")
@@ -2183,17 +2183,20 @@ class SettingsSectionsTest(unittest.TestCase):
 
     def test_the_new_sections_load_the_stored_values(self):
         d, _ = self.make(tray_enabled=True, close_to_tray=True, notify_updates=False, history_enabled=False,
-                         security_badges=False, cleanup_restore_point=False, check_interval_hours=6, cleanup_backup_days=90)
+                         security_badges=False, cleanup_restore_point=False, check_self_update=False,
+                         check_interval_hours=6, cleanup_backup_days=90)
         on = {key: t.box.isChecked() for key, t in d.toggles.items()}
         self.assertEqual(on, {"tray_enabled": True, "close_to_tray": True, "start_with_windows": False, "notify_updates": False,
-                              "history_enabled": False, "security_badges": False, "cleanup_restore_point": False})
+                              "history_enabled": False, "security_badges": False, "cleanup_restore_point": False,
+                              "check_self_update": False})
         self.assertEqual((d.check_hours.currentData(), d.backup_days.currentData()), (6, 90))
 
     def test_the_defaults_are_the_ones_config_py_has(self):
         d, _ = self.make()
         on = {key: t.box.isChecked() for key, t in d.toggles.items()}
         self.assertEqual(on, {"tray_enabled": False, "close_to_tray": False, "start_with_windows": False, "notify_updates": True,
-                              "history_enabled": True, "security_badges": True, "cleanup_restore_point": True})
+                              "history_enabled": True, "security_badges": True, "cleanup_restore_point": True,
+                              "check_self_update": True})
         self.assertEqual((d.check_hours.currentData(), d.backup_days.currentData()), (0, 30))
 
     def test_opening_the_dialog_writes_nothing(self):
@@ -2296,8 +2299,9 @@ class SettingsSectionsTest(unittest.TestCase):
     def test_the_wave_one_rows_still_come_first(self):
         d, _ = self.make()
         self.assertEqual(d.rows[0].title_text, "Publisher check")
-        self.assertEqual([r.title_text for r in d.rows[-4:]],
-                         ["Check for updates automatically", "Clear history", "Keep backups for", "Backups"])
+        self.assertEqual([r.title_text for r in d.rows[-5:]],
+                         ["Check for updates automatically", "Clear history", "Overrides, pins and rules",
+                          "Keep backups for", "Backups"])
 
     def test_english_and_persian_both_render_with_every_text_translated(self):
         d, _ = self.make()

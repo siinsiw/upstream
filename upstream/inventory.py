@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 
 UNINSTALL = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
 INSTALLSTATE_UNKNOWN = -1  # msi.h: Windows Installer has no record of the product
+INSTALLSTATE_LOCAL = 3     # msi.h: installed locally (SOURCE=4, DEFAULT=5 are also installed)
 
 _VIEWS = [
     (winreg.HKEY_LOCAL_MACHINE, "HKLM64", winreg.KEY_WOW64_64KEY, "machine", "x64"),
@@ -41,6 +42,11 @@ def make_ident(name: str) -> str:
     return " ".join(s.split())
 
 
+def scope_ident(app: InstalledApp) -> str:
+    """Disambiguated identifier for side-by-side installs across scope and architecture."""
+    return ":".join(part for part in (app.ident, app.scope, app.arch) if part)
+
+
 @dataclass
 class InstalledApp:
     reg_key: str          # unique per entry, e.g. HKLM64\{GUID}
@@ -65,10 +71,15 @@ class InstalledApp:
     no_repair: bool = False
     install_kind: str = ""        # installer framework of this copy, as installer.detect() names it; '' when the
                                   # Uninstall key can't tell (inplace.installed_kind then reads the uninstaller file)
+    orphan: bool = False          # True when all recorded paths on disk are gone (or MSI no longer knows the product)
 
     @property
     def ident(self) -> str:
         return make_ident(self.name)
+
+    @property
+    def scoped_ident(self) -> str:
+        return scope_ident(self)
 
 
 def _value(key, name: str):
@@ -119,15 +130,55 @@ def _install_date(key) -> str:
         return ""
 
 
-def _icon_path(raw: str) -> str:
+_ABS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_UNQUOTED_EXE = re.compile(r"^((?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+).*?\.(?:exe|com|bat|cmd|msi))(?=\s|$)", re.I)
+
+
+def _parse_icon_path(raw: str) -> str:
     if not raw:
         return ""
     s = os.path.expandvars(raw.strip())
     if s.startswith('"'):
         s = s[1:].split('"', 1)[0]
+    return re.sub(r",\s*-?\d+\s*$", "", s).strip()
+
+
+def _icon_path(raw: str) -> str:
+    s = _parse_icon_path(raw)
+    return s if s and os.path.isfile(s) else ""
+
+
+def _extract_exe_path(cmd: str) -> str:
+    """Absolute executable path parsed from an UninstallString command line, or '' when none is specified."""
+    if not cmd:
+        return ""
+    s = os.path.expandvars(cmd.strip())
+    if s.startswith('"'):
+        exe = s[1:].split('"', 1)[0].strip()
     else:
-        s = re.sub(r",\s*-?\d+\s*$", "", s)
-    return s if os.path.isfile(s) else ""
+        m = _UNQUOTED_EXE.match(s)
+        exe = m.group(1) if m else s.split(None, 1)[0]
+    return exe if _ABS_PATH.match(exe) else ""
+
+
+def _is_orphan(is_msi: bool, product_code: str | None, location: str,
+               uninstall: str, quiet: str, raw_icon: str) -> bool:
+    """True when an entry looks broken/orphaned: MSI has no record of it, or every recorded disk path is missing."""
+    if is_msi and product_code:
+        return _msi_state(product_code) == INSTALLSTATE_UNKNOWN
+    candidates: list[str] = []
+    if location:
+        candidates.append(location)
+    for cmd in (uninstall, quiet):
+        exe = _extract_exe_path(cmd)
+        if exe:
+            candidates.append(exe)
+    icon_file = _parse_icon_path(raw_icon)
+    if icon_file and _ABS_PATH.match(icon_file):
+        candidates.append(icon_file)
+    if not candidates:
+        return False
+    return not any(os.path.exists(p) for p in candidates)
 
 
 def folder_path(raw: str) -> str:
@@ -165,7 +216,7 @@ def _read_entry(key, reg_key: str, scope: str, arch: str) -> InstalledApp | None
     name = _text(key, "DisplayName")
     if not name:
         return None
-    if _value(key, "SystemComponent") == 1:
+    if _flag(key, "SystemComponent"):
         return None
     if _text(key, "ParentKeyName") or _text(key, "ParentDisplayName"):
         return None
@@ -178,10 +229,12 @@ def _read_entry(key, reg_key: str, scope: str, arch: str) -> InstalledApp | None
         return None
 
     location = folder_path(_text(key, "InstallLocation"))
-    icon = _icon_path(_text(key, "DisplayIcon"))
+    raw_icon = _text(key, "DisplayIcon")
+    icon = _icon_path(raw_icon)
     urls = [u for u in (_text(key, v) for v in _URL_VALUES) if u]
-    is_msi = _value(key, "WindowsInstaller") == 1
+    is_msi = _flag(key, "WindowsInstaller")
     subkey = reg_key.rsplit("\\", 1)[-1]
+    product_code = subkey if is_msi and GUID.fullmatch(subkey) else None
     uninstall, quiet = _text(key, "UninstallString"), _text(key, "QuietUninstallString")
     return InstalledApp(
         reg_key=reg_key,
@@ -197,7 +250,7 @@ def _read_entry(key, reg_key: str, scope: str, arch: str) -> InstalledApp | None
         uninstall_string=uninstall,
         quiet_uninstall_string=quiet,
         no_remove=_flag(key, "NoRemove"),
-        product_code=subkey if is_msi and GUID.fullmatch(subkey) else None,
+        product_code=product_code,
         system_component=_flag(key, "SystemComponent"),
         size_kb=_size_kb(key),
         install_date=_install_date(key),
@@ -205,6 +258,7 @@ def _read_entry(key, reg_key: str, scope: str, arch: str) -> InstalledApp | None
         no_modify=_flag(key, "NoModify"),
         no_repair=_flag(key, "NoRepair"),
         install_kind=_install_kind(key, subkey, is_msi, f"{uninstall} {quiet}"),
+        orphan=_is_orphan(is_msi, product_code, location, uninstall, quiet, raw_icon),
     )
 
 
@@ -212,7 +266,7 @@ def read_installed_apps(skipped_names: set[str] | None = None) -> list[Installed
     """Visible apps. Names of entries filtered out (system parts, patches, web
     shortcuts) go into skipped_names so winget rows for them are not re-added."""
     apps: list[InstalledApp] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str, str]] = set()
     for hive, label, view, scope, arch in _VIEWS:
         try:
             root = winreg.OpenKey(hive, UNINSTALL, 0, winreg.KEY_READ | view)
@@ -235,7 +289,7 @@ def read_installed_apps(skipped_names: set[str] | None = None) -> list[Installed
                     continue
                 if not app:
                     continue
-                dedupe = (app.name.lower(), app.version)
+                dedupe = (app.name.lower(), app.version, app.scope, app.arch)
                 if dedupe in seen:
                     continue
                 seen.add(dedupe)
@@ -292,8 +346,8 @@ def still_listed(app: InstalledApp) -> bool:
     listed = _key_exists(app.reg_key)
     if app.product_code:
         state = _msi_state(app.product_code)
-        if state == INSTALLSTATE_UNKNOWN:
+        if state == INSTALLSTATE_UNKNOWN or state in (1, 2):
             return False
-        if state is not None and state > 0:
-            return True  # Installer still has it, even while its key is mid-removal
+        if state is not None and state >= INSTALLSTATE_LOCAL:
+            return True  # Installer still has it installed, even while its key is mid-removal
     return listed

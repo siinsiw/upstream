@@ -270,6 +270,17 @@ class LocaleSiblingTests(unittest.TestCase):
         rows = [["Notes (de)", "Alpha.Notes.de", "1"], ["Notes (de)", "Beta.Notes.de", "1"]]
         self.assertEqual(len(discover._collapse_locales(rows)), 2)
 
+    def test_edition_tags_cli_dev_pro_lts_are_not_collapsed_as_locales(self):
+        rows = [
+            ["Demo", "Pub.Demo", "1.0"],
+            ["Demo (cli)", "Pub.Demo.cli", "1.0"],
+            ["Demo (dev)", "Pub.Demo.dev", "1.0"],
+            ["Demo (pro)", "Pub.Demo.pro", "1.0"],
+            ["Demo (lts)", "Pub.Demo.lts", "1.0"],
+        ]
+        self.assertEqual([r[1] for r in discover._collapse_locales(rows)],
+                         ["Pub.Demo", "Pub.Demo.cli", "Pub.Demo.dev", "Pub.Demo.pro", "Pub.Demo.lts"])
+
 
 class FakeProc:
     """A winget process that answers after `after` seconds, or never."""
@@ -323,6 +334,14 @@ class RunTests(unittest.TestCase):
             with self.assertRaises(Cancelled):
                 search("firefox", cancel=token)
         self.assertTrue(proc.killed)
+
+    def test_precancelled_token_never_spawns_winget(self):
+        token = CancelToken()
+        token.cancel()
+        with mock.patch.object(discover.subprocess, "Popen") as popen:
+            with self.assertRaises(Cancelled):
+                search("firefox", cancel=token)
+        popen.assert_not_called()
 
     def test_a_search_that_never_ends_times_out(self):
         proc = FakeProc(after=60)

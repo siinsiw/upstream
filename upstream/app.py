@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
+import math
 import os
 import sys
 import threading
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
@@ -33,11 +35,12 @@ class Launch:
     minimized: bool = False     # --minimized: no window at start (the Windows start-up entry)
     elevated: bool = False      # --elevated: relaunched with administrator rights (elevation.relaunch_elevated)
     wait_pid: int = 0           # --wait-pid <pid>: let that process exit before taking over
+    check_json: bool = False    # --check-json: headless scan, print JSON summary to stdout and exit 0
 
 
 def parse_launch(argv: list[str]) -> Launch:
     """Anything else (Qt's own options) is left to Qt. Never raises: a bad value is ignored."""
-    minimized = elevated = False
+    minimized = elevated = check_json = False
     wait_pid = 0
     args = iter(argv)
     for arg in args:
@@ -45,10 +48,12 @@ def parse_launch(argv: list[str]) -> Launch:
             minimized = True
         elif arg == "--elevated":
             elevated = True
+        elif arg == "--check-json":
+            check_json = True
         elif arg == "--wait-pid" or arg.startswith("--wait-pid="):
             value = arg.partition("=")[2] if "=" in arg else next(args, "")
             wait_pid = int(value) if value.isascii() and value.isdigit() else 0
-    return Launch(minimized, elevated, wait_pid)
+    return Launch(minimized, elevated, wait_pid, check_json)
 
 
 def _clean_settings(settings: Settings):
@@ -57,46 +62,121 @@ def _clean_settings(settings: Settings):
     theme = settings.get("theme")
     if not (isinstance(theme, str) and (theme == "system" or theme in THEMES)):
         settings.set("theme", "system")
-    if settings.get("language") not in LANGUAGES:
+    language = settings.get("language")
+    if not (isinstance(language, str) and language in LANGUAGES):
         settings.set("language", "en")
     for key, allowed in (("publisher_policy", ("ask", "block", "off")),
                          ("close_apps_policy", ("ask", "auto", "never")),
                          ("metered_policy", ("ask", "skip", "ignore")),
                          ("battery_policy", ("ask", "skip", "ignore"))):
-        if settings.get(key) not in allowed:
+        value = settings.get(key)
+        if not (isinstance(value, str) and value in allowed):
             settings.set(key, "ask")
     proxy = settings.get("proxy")
-    if not (isinstance(proxy, dict) and proxy.get("mode") in ("system", "none", "custom")
+    if not (isinstance(proxy, dict) and isinstance(proxy.get("mode"), str)
+            and proxy.get("mode") in ("system", "none", "custom")
             and isinstance(proxy.get("url", ""), str)):
         settings.set("proxy", {"mode": "system", "url": ""})
     timeout = settings.get("install_timeout_min")
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout < 0:
         settings.set("install_timeout_min", 30)
-    for key, kind in (("signers", dict), ("signers_approved", dict), ("pins", dict), ("auto_update", list)):
+    for key, default in (("cleanup_backup_days", 30), ("check_interval_hours", 0), ("hold_new_releases_hours", 0)):
+        value = settings.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            settings.set(key, default)
+    for key, kind in (("overrides", dict), ("ignored", list), ("skipped", dict),
+                      ("signers", dict), ("signers_approved", dict), ("pins", dict), ("auto_update", list)):
         if not isinstance(settings.get(key), kind):
             settings.set(key, kind())
-    if settings.get("last_tab") not in TABS:
+    last_tab = settings.get("last_tab")
+    if not (isinstance(last_tab, str) and last_tab in TABS):
         settings.set("last_tab", "updates")
 
 
 def _show_window(window: MainWindow, settings: Settings, launch: Launch) -> None:
     if not launch.minimized:
         window.show()
-    elif not settings.get("tray_enabled"):
-        window.showMinimized()      # with no tray icon nothing else would show that Upstream is running
+    else:
+        bg = getattr(window, "background", None)
+        has_tray = bool(bg.has_tray) if bg is not None else bool(settings.get("tray_enabled"))
+        if not has_tray:
+            window.showMinimized()      # with no tray icon nothing else would show that Upstream is running
 
 
 def _show_crash_report(window: MainWindow) -> None:
-    """The report of an earlier crash, once the window is up. A hidden window (a start-up launch that lives
-    in the tray) leaves it for a start the user sees."""
+    """The report of an earlier crash, once the window is up. A hidden or minimised window (a start-up launch that lives
+    in the tray or taskbar) leaves it for when the user actually opens the window."""
     try:
         path = stability.pending_crash_report()
-        if path is None or not window.isVisible():
+        if path is None or not window.isVisible() or window.isMinimized():
             return
         CrashReportDialog(path, window).exec()
         stability.mark_reported(path)
     except Exception:
         log.exception("Could not show the crash report")
+
+
+class _CrashReportWatcher(QObject):
+    """Shows a pending crash report once a tray/minimized start is later revealed to the user."""
+
+    def __init__(self, window):
+        super().__init__(window if isinstance(window, QObject) else None)
+        self.window = window
+        self._scheduled = False
+        if isinstance(window, QObject):
+            window.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self.window and event.type() in (QEvent.Type.Show, QEvent.Type.WindowStateChange):
+            if self.window.isVisible() and not self.window.isMinimized() and not self._scheduled:
+                if stability.pending_crash_report() is None:
+                    self.window.removeEventFilter(self)
+                else:
+                    self._scheduled = True
+                    QTimer.singleShot(CRASH_REPORT_DELAY_MS, self._trigger)
+        return False
+
+    def _trigger(self):
+        self._scheduled = False
+        if not self.window.isVisible() or self.window.isMinimized():
+            return
+        _show_crash_report(self.window)
+        if stability.pending_crash_report() is None:
+            self.window.removeEventFilter(self)
+
+
+def _run_check_json(out=None) -> int:
+    """Headless update scan: print JSON summary to stdout and exit 0 (no Qt window needed)."""
+    from .scanner import Scanner
+    migrate_legacy()
+    settings = Settings()
+    _clean_settings(settings)
+    net.configure(settings)
+    statuses = Scanner(settings, Cache()).scan()
+    updates = [
+        {
+            "name": s.app.name,
+            "installed": s.app.version,
+            "latest": s.update.version,
+            "source": s.update.source,
+            "origin": s.update.origin,
+            "winget_id": s.winget_id,
+            "repo": s.repo,
+            "size": s.update.size,
+            "page_url": s.update.page_url,
+        }
+        for s in statuses if s.update
+    ]
+    payload = {
+        "upstream_version": __version__,
+        "checked": len(statuses),
+        "updates_count": len(updates),
+        "updates": updates,
+    }
+    stream = sys.stdout if out is None else out
+    stream.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    stream.flush()
+    return 0
 
 
 def _start_housekeeping() -> None:
@@ -121,6 +201,9 @@ def _purge_old_backups(settings: Settings) -> None:
 def main() -> int:
     launch = parse_launch(sys.argv[1:])
     setup_logging()
+    if launch.check_json:
+        log.info("Upstream %s running headless --check-json (pid %d)", __version__, os.getpid())
+        return _run_check_json()
     log.info("Upstream %s starting (pid %d%s%s)", __version__, os.getpid(),
              ", minimized" if launch.minimized else "", ", elevated" if launch.elevated else "")
 
@@ -175,6 +258,7 @@ def main() -> int:
     background.start(minimized=launch.minimized)
     app.aboutToQuit.connect(background.stop)
     app.aboutToQuit.connect(window.shutdown)
+    _CrashReportWatcher(window)
     _show_window(window, settings, launch)
     QTimer.singleShot(150, window.start_scan)
     QTimer.singleShot(CRASH_REPORT_DELAY_MS, lambda: _show_crash_report(window))

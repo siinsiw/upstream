@@ -20,7 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import shiboken6                                                          # noqa: E402
 from PySide6.QtCore import QEvent                                         # noqa: E402
 from PySide6.QtGui import QGuiApplication, QPalette                       # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit        # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QTextBrowser        # noqa: E402
 
 from upstream import details, i18n, installer, inventory                  # noqa: E402
 from upstream.context import CancelToken                                  # noqa: E402
@@ -141,8 +141,12 @@ class HelpersTest(unittest.TestCase):
     def test_format_size(self):
         self.assertEqual(details.format_size(0), "0 B")
         self.assertEqual(details.format_size(512), "512 B")
+        self.assertEqual(details.format_size(1023), "1023 B")
+        self.assertEqual(details.format_size(1024), "1.0 KB")
         self.assertEqual(details.format_size(2048), "2.0 KB")
+        self.assertEqual(details.format_size(1024 * 1024 - 1), "1.0 MB")
         self.assertEqual(details.format_size(10953728), "10.4 MB")
+        self.assertEqual(details.format_size(1024 ** 3 - 1), "1.0 GB")
         self.assertEqual(details.format_size(5 * 1024 ** 3), "5.0 GB")
         self.assertEqual(details.format_size(5000 * 1024 ** 3), "5000.0 GB")
 
@@ -209,7 +213,9 @@ class FolderTest(TempTree):
         self.assertEqual(details.install_folder(make_app(uninstall_string=f'"{setup}" /uninstall')), "")
 
     def test_a_bundle_exe_in_a_cache_is_not_the_apps_folder(self):
-        for relative in ("Package Cache/{B6CE88EB-2CE3-4D91-8EFC-425AE1F48CAF}/python.exe", "Pkg/{b6ce88eb-2ce3-4d91-8efc-425ae1f48caf}/x.exe",
+        for relative in ("Package Cache/{B6CE88EB-2CE3-4D91-8EFC-425AE1F48CAF}/python.exe",
+                         "Pkg/{b6ce88eb-2ce3-4d91-8efc-425ae1f48caf}/x.exe",
+                         "Pkg/{b6ce88eb-2ce3-4d91-8efc-425ae1f48caf}/sub/x.exe",
                          "Local/Package Cache/anything/x.exe"):
             with self.subTest(relative=relative):
                 self.assertEqual(details.install_folder(make_app(icon_path=str(self.file(relative)))), "")
@@ -237,6 +243,18 @@ class FolderTest(TempTree):
         if made.returncode:
             self.skipTest("could not create a junction")
         self.assertEqual(details.folder_size(str(self.root / "app")), (100, True))
+        # A root folder that is itself a junction is not walked either.
+        self.assertEqual(details.folder_size(str(link)), (0, True))
+
+    def test_folder_size_handles_long_paths_over_260_chars(self):
+        deep = "\\\\?\\" + str(self.root)
+        for i in range(12):
+            deep = os.path.join(deep, f"subdir_{i:02d}_" + "a" * 22)
+        os.makedirs(deep, exist_ok=True)
+        with open(os.path.join(deep, "payload.bin"), "wb") as fh:
+            fh.write(b"x" * 777)
+        self.assertGreater(len(deep), 260)
+        self.assertEqual(details.folder_size(str(self.root)), (777, True))
 
     def test_folder_size_caps_report_a_lower_bound(self):
         for i in range(10):
@@ -304,6 +322,32 @@ class SignerTest(TempTree):
     def test_a_signature_windows_does_not_trust_keeps_its_signer(self):
         result, _ = self.run_signer(self.app_with("acme.exe"), [("NotTrusted", "Shady Ltd")])
         self.assertEqual(result, ("NotTrusted", "Shady Ltd"))
+
+    def test_severe_findings_beat_not_signed(self):
+        result, _ = self.run_signer(self.app_with("acme.exe", "unins000.exe"),
+                                    [("NotSigned", ""), ("HashMismatch", "")])
+        self.assertEqual(result, ("HashMismatch", ""))
+        details._signed.clear()
+        result, _ = self.run_signer(self.app_with("acme.exe", "unins000.exe"),
+                                    [("NotSigned", ""), ("NotTrusted", "Shady Ltd")])
+        self.assertEqual(result, ("NotTrusted", "Shady Ltd"))
+
+    def test_candidate_paths_are_deduplicated_case_insensitively(self):
+        exe = self.file("Acme/acme.exe")
+        a = make_app(reg_key="HKCU\\AcmeCase", name="Acme", product_code=None, is_msi=False, install_kind="",
+                     install_location=str(self.root / "Acme"), icon_path=str(exe).upper(),
+                     uninstall_string=f'"{str(exe).lower()}" /S')
+        result, probe = self.run_signer(a, [("NotSigned", "")])
+        self.assertEqual(result, ("NotSigned", ""))
+        self.assertEqual(probe.call_count, 1)
+
+    def test_invalidate_signer_clears_cache_for_app(self):
+        a = self.app_with("acme.exe")
+        self.run_signer(a, [("Valid", "Acme Inc")])
+        details.invalidate_signer(a)
+        result, probe = self.run_signer(a, [("Valid", "New Publisher")])
+        self.assertEqual(result, ("Valid", "New Publisher"))
+        self.assertEqual(probe.call_count, 1)
 
     def test_powershell_failing_is_unknown_and_not_remembered(self):
         a = self.app_with("acme.exe")
@@ -380,7 +424,7 @@ class RepairTest(TempTree):
         self.assertEqual(result, (True, "{name} was repaired.", {"name": "Filmju"}))
         (file, params), kwargs = run.call_args
         self.assertTrue(file.lower().endswith("msiexec.exe"))
-        self.assertEqual(params, f"/fa {CODE} /passive /norestart")
+        self.assertEqual(params, f"/famus {CODE} /passive /norestart")
         self.assertNotIn("/qn", params)
         self.assertEqual(steps, [("Repairing {name}…", {"name": "Filmju"})])
 
@@ -482,6 +526,8 @@ class ModifyTest(TempTree):
             "network path": make_app(product_code=None, modify_path='"\\\\server\\share\\setup.exe" /modify'),
             "inside windows": make_app(product_code=None, modify_path=f'"{windows}\\System32\\cmd.exe" /c start x'),
             "not a program": make_app(product_code=None, modify_path=f'"{self.file("Vendor/readme.txt")}"'),
+            "batch script": make_app(product_code=None, modify_path=f'"{self.file("Vendor/modify.bat")}"'),
+            "cmd script": make_app(product_code=None, modify_path=f'"{self.file("Vendor/modify.cmd")}"'),
             "bare name": make_app(product_code=None, modify_path="rundll32.exe shell32.dll,Control_RunDLL"),
             "control character": self.vendor("/modify\r\ncalc.exe"),
         }
@@ -495,6 +541,15 @@ class ModifyTest(TempTree):
                 self.assertFalse(details.can_modify(a))
                 template, _ = details.modify_blocker(a)
                 self.assertIn(template, i18n.FA)
+
+    def test_modify_rejects_realpath_into_windows_and_expanded_control_chars(self):
+        windows = os.environ.get("SystemRoot", r"C:\Windows")
+        prog = self.file("Vendor/setup.exe")
+        a = make_app(product_code=None, is_msi=False, modify_path=f'"{prog}" %UPSTREAM_TEST_CTL%')
+        with mock.patch.dict(os.environ, {"UPSTREAM_TEST_CTL": "/m\r\nevil"}):
+            self.assertFalse(details.can_modify(a))
+        with mock.patch.object(details.os.path, "realpath", return_value=os.path.join(windows, "System32", "cmd.exe")):
+            self.assertFalse(details._safe_program(str(prog)))
 
     def test_modify_opens_the_program_and_returns_at_once(self):
         a = self.vendor("/modify")
@@ -710,8 +765,9 @@ class DialogTest(unittest.TestCase):
         self.assertNotIn("repo", shown)            # the update's own source already says it
         self.assertEqual(shown["winget"], "Filmju.Filmju")
         self.assertEqual(dialog._cells["latest"].property("tone"), "accent")
-        box = dialog.scroll.widget().findChildren(QPlainTextEdit)[0]
-        self.assertEqual(box.toPlainText(), notes.strip())
+        box = (dialog.scroll.widget().findChildren(QTextBrowser) or dialog.scroll.widget().findChildren(QPlainTextEdit))[0]
+        self.assertIn("2.0", box.toPlainText())
+        self.assertIn("fixed CVE-2026-1", box.toPlainText())
         self.assertTrue(box.isReadOnly())
 
     def test_without_an_update(self):
@@ -728,8 +784,8 @@ class DialogTest(unittest.TestCase):
         self.assertEqual(self.texts(held)["latest"], "Held at 1.0.1")
 
     def test_long_notes_are_cut(self):
-        dialog = self.make(update=Update("winget", "2", "Filmju.Filmju", notes="x" * 10_000))
-        box = dialog.scroll.widget().findChildren(QPlainTextEdit)[0]
+        dialog = self.make(update=Update("winget", "2", "Filmju.Filmju", notes="x" * (ui.NOTES_LIMIT + 2000)))
+        box = (dialog.scroll.widget().findChildren(QTextBrowser) or dialog.scroll.widget().findChildren(QPlainTextEdit))[0]
         self.assertEqual(len(box.toPlainText()), ui.NOTES_LIMIT)
 
     def test_links_open_web_addresses_only(self):

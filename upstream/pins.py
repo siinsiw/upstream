@@ -5,9 +5,10 @@ at all. Major offers only updates inside the major line the app is on (3.12.4 ->
 from __future__ import annotations
 
 import logging
+from functools import cmp_to_key
 
 from . import winget
-from .versioning import parse_version
+from .versioning import compare, is_newer, is_prerelease, parse_version
 
 log = logging.getLogger("upstream.pins")
 
@@ -62,6 +63,24 @@ def blocks(pin: dict | None, installed: str, candidate: str) -> bool:
         return True
     line, core = major_line(pin, installed), parse_version(candidate)
     return line is None or not core or core[0] != line
+
+
+def newest_in_line(versions: list[str], installed: str, line: int,
+                   include_prereleases: bool = False) -> str | None:
+    """Newest version in `versions` belonging to major `line` that is newer than `installed`, or None."""
+    candidates: list[str] = []
+    for v in versions:
+        core = parse_version(v)
+        if not core or core[0] != line:
+            continue
+        if not include_prereleases and is_prerelease(v):
+            continue
+        if is_newer(v, installed):
+            candidates.append(v)
+    if not candidates:
+        return None
+    candidates.sort(key=cmp_to_key(lambda a, b: compare(a, b) or 0), reverse=True)
+    return candidates[0]
 
 
 def available_versions(winget_id: str) -> list[str]:

@@ -3,15 +3,26 @@ Everything is offline: GitHub and winget answers are canned."""
 from __future__ import annotations
 
 import copy
+import email.message
+import io
+import os
 import string
+import subprocess
+import tempfile
 import time
+import unicodedata
 import unittest
+import urllib.error
+from datetime import datetime, timezone
+from pathlib import Path
 from unittest import mock
 
-from upstream import scanner, winget
-from upstream.github import Asset, GitHub, RateLimited, _asset_kind, pick_asset, rank_repos, repo_from_urls
-from upstream.inventory import InstalledApp
-from upstream.scanner import AppStatus, Scanner
+from upstream import inventory, scanner, site, winget
+from upstream.github import (
+    Asset, GitHub, RateLimited, _arch_of, _asset_kind, _shape, pick_asset, rank_repos, repo_from_urls,
+)
+from upstream.inventory import InstalledApp, make_ident, scope_ident
+from upstream.scanner import AppStatus, Scanner, test_source
 from upstream.translations import detection
 from upstream.versioning import clean, compare, is_newer, is_prerelease, parse_version, same_version
 from upstream.winget import WingetRow, match_rows
@@ -38,8 +49,10 @@ class FakeCache:
         value = self.store.get((section, key))
         return copy.deepcopy(value) if value is not None else None
 
-    def put(self, section, key, value):
-        self.store[(section, key)] = dict(value, ts=time.time())
+    def put(self, section, key, value, *, preserve_ts=False):
+        old = self.store.get((section, key))
+        ts = old["ts"] if preserve_ts and isinstance(old, dict) and "ts" in old else time.time()
+        self.store[(section, key)] = dict(value, ts=ts)
 
     def save(self):
         pass
@@ -134,6 +147,10 @@ class VersionOrderTest(unittest.TestCase):
         ("2024-03-14-12-55", "2024-03-14", 1),
         ("20240314", "2024-03-14", 0),
         ("autobuild-2024-04-02-12-55", "2024-03-14", 1),
+        ("2024-03-14.1", "2024-03-14", 1),
+        ("2024-03-14.2", "2024-03-14.1", 1),
+        ("2024", "2024.1", -1),
+        ("2024.1", "2024", 1),
     ]
     NO_ORDER = [
         ("2026.11.02", "8.0.1"),
@@ -200,7 +217,8 @@ class VersionOrderTest(unittest.TestCase):
         for text in ("1.2.3-beta.1", "3.13.0rc1", "3.13.0a1", "2.0-preview", "1.0.0-dev", "1.2.3b", "v1.2.3a",
                      "1.2.3-b", "1.2.3b2"):
             self.assertTrue(is_prerelease(text), text)
-        for text in ("1.2.3", "1.1.1k", "1.0.2u", "2.51.0.windows.1", "v8.8.3", "1.2.3-windows", "1.2.3-x64", ""):
+        for text in ("1.2.3", "1.1.1k", "1.0.2u", "2.51.0.windows.1", "v8.8.3", "1.2.3-windows", "1.2.3-x64", "",
+                     "v2.0.0 - Added image preview", "Release 1.2.3 - A security fix"):
             self.assertFalse(is_prerelease(text), text)
 
 
@@ -640,11 +658,12 @@ class WingetShowTest(unittest.TestCase):
 
 
 class FakeSettings:
-    def __init__(self, overrides=None):
+    def __init__(self, overrides=None, values=None):
         self.overrides = overrides or {}
+        self.values = values or {}
 
     def get(self, key, default=None):
-        return default
+        return copy.deepcopy(self.values.get(key, default))
 
     def override(self, ident):
         return copy.deepcopy(self.overrides.get(ident, {}))
@@ -746,6 +765,400 @@ class ScannerTest(unittest.TestCase):
         with mock.patch.object(scanner.winget, "show", return_value={"v": winget.META_VERSION, "urls": []}) as show:
             sc._refresh_meta(statuses, lambda *a: None)
         self.assertEqual([c.args[0] for c in show.call_args_list], ["Old.Entry"])
+
+    def test_failed_winget_show_does_not_poison_cache(self):
+        sc = self.scanner()
+        status = AppStatus(make_app("Offline"), winget_id="Offline.App")
+        with mock.patch.object(scanner.winget, "show", return_value=None):
+            sc._refresh_meta([status], lambda *a: None)
+        self.assertIsNone(sc.cache.entry("winget_meta", "Offline.App"))
+
+    def test_clearing_winget_override_clears_forced_id(self):
+        sc = self.scanner({"demo": {"winget": "Forced.Id"}})
+        status = AppStatus(make_app("Demo"))
+        sc._apply_override(status)
+        self.assertEqual((status.winget_id, status.winget_forced), ("Forced.Id", True))
+        sc.settings.overrides.clear()
+        sc._apply_override(status)
+        self.assertEqual((status.winget_id, status.winget_forced), (None, False))
+
+    def test_stale_or_older_winget_available_is_not_offered(self):
+        sc = self.scanner(github=RecordingGitHub(found=None))
+        for avail in ("1.0", "0.9"):
+            with self.subTest(avail=avail):
+                status = AppStatus(make_app("Demo", "1.0"), winget_id="Demo.App", winget_available=avail)
+                sc.resolve(status, False)
+                self.assertIsNone(status.update)
+
+    def test_truncated_winget_name_matches_hidden_registry_entry(self):
+        hidden = {"microsoft visual c++ 2015-2022 redistributable (x64)"}
+        self.assertTrue(scanner._is_hidden("Microsoft Visual C++ 2015-2022 Redistrib…", hidden))
+        self.assertFalse(scanner._is_hidden("Windows Terminal", hidden))
+
+    def test_recheck_does_not_mutate_shared_size_budget(self):
+        sc = self.scanner(github=RecordingGitHub(found=None))
+        original = sc._sizes
+        status = AppStatus(make_app("Demo", "1.0"))
+        sc.recheck(status)
+        self.assertIs(sc._sizes, original)
+
+    def test_winget_release_notes_populate_update_and_security_badge(self):
+        sc = self.scanner(github=RecordingGitHub(found=None))
+        sc.cache.put("winget_meta", "Demo.App", {
+            "v": winget.META_VERSION, "version": "2.0", "urls": [],
+            "release_notes": "Security update fixing CVE-2026-4242.",
+        })
+        status = AppStatus(make_app("Demo", "1.0"), winget_id="Demo.App", winget_available="2.0")
+        sc.resolve(status, False)
+        self.assertEqual(status.update.notes, "Security update fixing CVE-2026-4242.")
+        self.assertEqual([b.kind for b in status.badges], ["security"])
+
+    def test_release_cooldown_holds_recent_non_security_releases_only(self):
+        now = time.time()
+        recent_iso = datetime.fromtimestamp(now - 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        old_iso = datetime.fromtimestamp(now - 48 * 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        rel_recent = {**api_release("v2.0.0", ["Demo-Setup-x64.exe"]), "published_at": recent_iso, "body": "Minor tweaks"}
+        rel_sec = {**api_release("v2.0.0", ["Demo-Setup-x64.exe"]), "published_at": recent_iso,
+                   "body": "Fixes CVE-2026-1111"}
+        rel_old = {**api_release("v2.0.0", ["Demo-Setup-x64.exe"]), "published_at": old_iso, "body": "Minor tweaks"}
+
+        def run(rel, hours):
+            sc = Scanner(FakeSettings({"demo": {"github": "o/r"}}, {"hold_new_releases_hours": hours}), FakeCache())
+            sc._gh = github_with({"o/r": [rel]})
+            st = AppStatus(make_app("Demo", "1.0"))
+            sc.resolve(st, False)
+            return st
+
+        held = run(rel_recent, 24)
+        self.assertGreater(held.update.held_until, now)
+        self.assertAlmostEqual(held.update.held_until, held.update.published_at + 24 * 3600, delta=2.0)
+        self.assertEqual(run(rel_sec, 24).update.held_until, 0.0, "security fixes bypass cooldown")
+        self.assertEqual(run(rel_old, 24).update.held_until, 0.0, "releases past cooldown are not held")
+        self.assertEqual(run(rel_recent, 0).update.held_until, 0.0, "cooldown off by default")
+
+
+class WingetTableAndShowRegressionTest(unittest.TestCase):
+    def test_parse_table_cjk_widths_and_single_space_available(self):
+        def cells(text: str) -> int:
+            return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+        def fmt(cols, widths):
+            return " ".join(c + " " * (w - cells(c)) for c, w in zip(cols, widths)).rstrip()
+
+        # Single space between Version and Available when Version values fit header width.
+        header = "Name             Id               Version Available"
+        lines = [
+            header,
+            "-" * len(header),
+            "Demo App         Demo.App         1.0.0   2.0.0",
+            "Other App        Other.App        3.1.0",
+        ]
+        parsed = winget._parse_table(lines)
+        self.assertEqual(parsed[0][:4], ["Demo App", "Demo.App", "1.0.0", "2.0.0"])
+        self.assertEqual(parsed[1][:4], ["Other App", "Other.App", "3.1.0", ""])
+
+        # CJK header with double-width characters.
+        widths = [14, 16, 8, 8]
+        cjk = [
+            fmt(["名称", "ID", "版本", "可用"], widths),
+            "-" * (sum(widths) + 3),
+            fmt(["微信", "Tencent.WeChat", "3.9.0", "4.0.1"], widths),
+        ]
+        self.assertEqual(winget._parse_table(cjk), [["微信", "Tencent.WeChat", "3.9.0", "4.0.1"]])
+
+    def test_winget_run_passes_accept_source_agreements_and_checks_returncode(self):
+        ok = mock.Mock(returncode=0, stdout=b"Found Demo [Demo.App]\r\nVersion: 2.0\r\n", stderr=b"")
+        with mock.patch.object(winget.subprocess, "run", return_value=ok) as run:
+            meta = winget.show("Demo.App")
+        self.assertEqual(meta["version"], "2.0")
+        cmd = run.call_args.args[0]
+        self.assertIn("--accept-source-agreements", cmd)
+        self.assertIn("--disable-interactivity", cmd)
+
+        fail = mock.Mock(returncode=1, stdout=b"Failed when searching source", stderr=b"")
+        with mock.patch.object(winget.subprocess, "run", return_value=fail), \
+                self.assertLogs("upstream.winget", "WARNING"):
+            self.assertIsNone(winget.show("Demo.App"))
+
+    def test_show_ignores_copyright_and_sha256_strips_url_punct_and_reads_release_notes(self):
+        text = "\n".join([
+            "Found Demo [Demo.App]",
+            "Copyright: 2024",
+            "Release Notes:",
+            "  - Fixed crash on startup",
+            "  - Fixed CVE-2024-9999: buffer overflow",
+            "Release Notes Url: https://github.com/o/demo/releases/tag/v2.0.",
+            "Homepage: https://demo.example/home).",
+            "Installer:",
+            "  Installer Type: inno",
+            "  Installer Url: https://demo.example/dl/Demo-2.0.exe,",
+            "  Installer SHA256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        ])
+        with mock.patch.object(winget, "_run", return_value=text.splitlines()):
+            meta = winget.show("Demo.App")
+        self.assertIsNone(meta["version"])
+        self.assertEqual(meta["installer_url"], "https://demo.example/dl/Demo-2.0.exe")
+        self.assertEqual(meta["homepage"], "https://demo.example/home")
+        self.assertIn("Fixed CVE-2024-9999: buffer overflow", meta["release_notes"])
+        self.assertNotIn("Release Notes Url", meta["release_notes"])
+
+
+class GitHubRegressionTest(unittest.TestCase):
+    def test_shape_preserves_architecture_tokens(self):
+        self.assertNotEqual(_shape("App-1.0-x64.exe"), _shape("App-2.0-x86.exe"))
+        self.assertEqual(_shape("App-1.0-x64.exe"), _shape("App-2.0-x64.exe"))
+        self.assertNotEqual(_shape("Git-2.50.0-64-bit.exe"), _shape("Git-2.51.0-32-bit.exe"))
+        self.assertNotEqual(_shape("App-1.0-win64.exe"), _shape("App-1.0-win32.exe"))
+        self.assertNotEqual(_shape("App-1.0-arm64.exe"), _shape("App-1.0-x64.exe"))
+        # Hint for x64 must not boost x86 asset.
+        picked = pick_asset(assets("App-2.0-x86.exe", "App-2.0-x64.exe"), make_app("App", arch="x64"),
+                            "x64", hint_name="App-1.0-x64.exe")
+        self.assertEqual(picked.name, "App-2.0-x64.exe")
+
+    def test_arch_of_recognizes_win32_as_x86(self):
+        self.assertEqual(_arch_of("app-1.0-win32.exe"), "x86")
+        self.assertEqual(_arch_of("app-1.0-win32-x64.exe"), "x64")
+
+    def test_github_url_requires_real_host_boundary_and_strips_trailing_dot(self):
+        self.assertIsNone(repo_from_urls(["https://evil.com/github.com/owner/repo"]))
+        self.assertEqual(repo_from_urls(["https://github.com/owner/repo."]), "owner/repo")
+        self.assertEqual(repo_from_urls(["See github.com/owner/repo."]), "owner/repo")
+
+    def test_releases_digest_filter_cache_case_notes_limit_and_published_at(self):
+        cache = FakeCache()
+        gh = GitHub(cache, None)
+        long_body = "A" * 18_000 + " CVE-2026-7777"
+        payload = [{
+            "tag_name": "v2.0.0", "name": "v2.0.0", "html_url": "https://github.com/Owner/Repo/releases/tag/v2.0.0",
+            "prerelease": False, "draft": False, "body": long_body, "published_at": "2026-11-20T10:00:00Z",
+            "assets": [
+                {"name": "a.exe", "browser_download_url": "https://example.invalid/a.exe", "size": 10,
+                 "digest": "sha256:deadbeef"},
+                {"name": "b.exe", "browser_download_url": "https://example.invalid/b.exe", "size": 10,
+                 "digest": "sha512:cafebabe"},
+            ],
+        }]
+        calls = []
+
+        def fake_req(path, etag):
+            calls.append(path)
+            return 200, payload, '"e1"'
+
+        gh._request = fake_req
+        rels = gh.releases("Owner/Repo")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(rels[0].assets[0].sha256, "deadbeef")
+        self.assertIsNone(rels[0].assets[1].sha256)
+        self.assertIn("CVE-2026-7777", rels[0].notes)
+        self.assertGreater(rels[0].published_at, 1_700_000_000)
+        # Different case hits the same normalized cache entry.
+        gh.releases("owner/repo")
+        self.assertEqual(len(calls), 1)
+
+    def test_request_handles_secondary_rate_limit_and_always_closes_http_error(self):
+        gh = GitHub(FakeCache(), None)
+        for code, hdrs, raises in [
+            (403, {"Retry-After": "120"}, RateLimited),
+            (304, {}, None),
+            (404, {}, None),
+            (500, {}, urllib.error.HTTPError),
+        ]:
+            with self.subTest(code=code):
+                gh.limited_until = None
+                msg = email.message.Message()
+                for k, v in hdrs.items():
+                    msg[k] = v
+                err = urllib.error.HTTPError("https://api.github.com/x", code, "err", msg, io.BytesIO(b""))
+                err.close = mock.Mock(wraps=err.close)
+                with mock.patch.object(scanner.winget.net, "urlopen", side_effect=err):
+                    if raises:
+                        with self.assertRaises(raises):
+                            gh._request("/repos/o/r/releases", '"etag"')
+                    else:
+                        gh._request("/repos/o/r/releases", '"etag"')
+                err.close.assert_called()
+
+
+class SiteRuleRegressionTest(unittest.TestCase):
+    class _Resp:
+        def __init__(self, body: bytes, final_url: str):
+            self._body, self._url = body, final_url
+            self.headers = email.message.Message()
+
+        def read(self, n=-1):
+            return self._body[:n] if n >= 0 else self._body
+
+        def geturl(self):
+            return self._url
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def test_rejects_non_http_schemes(self):
+        for bad in ("file:///C:/Windows/win.ini", "ftp://example.com/page", "javascript:alert(1)"):
+            with self.subTest(url=bad), self.assertRaises(ValueError):
+                site.check({"url": bad, "version_regex": r"(\d+\.\d+)"})
+        resp = self._Resp(b"version 2.0", "https://example.com/dl/")
+        with mock.patch.object(site.net, "urlopen", return_value=resp):
+            with self.assertRaises(ValueError):
+                site.check({"url": "https://example.com/dl/", "version_regex": r"(\d+\.\d+)",
+                            "download_url": "file:///C:/evil-{version}.exe"})
+
+    def test_alternation_regex_redirect_base_and_version_validation(self):
+        resp = self._Resp(b"Latest: ver-3.4.5", "https://cdn.example.com/releases/index.html")
+        with mock.patch.object(site.net, "urlopen", return_value=resp):
+            ver, dl = site.check({
+                "url": "https://example.com/start",
+                "version_regex": r"(?:release-(\d+\.\d+\.\d+)|ver-(\d+\.\d+\.\d+))",
+                "download_url": "files/app-{version}.exe",
+            })
+        self.assertEqual((ver, dl), ("3.4.5", "https://cdn.example.com/releases/files/app-3.4.5.exe"))
+
+        bad_resp = self._Resp(b"Latest: ../../evil", "https://example.com/")
+        with mock.patch.object(site.net, "urlopen", return_value=bad_resp):
+            with self.assertRaises(ValueError):
+                site.check({"url": "https://example.com/", "version_regex": r"Latest:\s*(\S+)",
+                            "download_url": "https://example.com/{version}.exe"})
+
+
+class InventoryRegressionTest(unittest.TestCase):
+    def test_still_listed_requires_installed_msi_state(self):
+        msi_app = make_app("MsiApp", is_msi=True, product_code="{11111111-1111-1111-1111-111111111111}")
+        with mock.patch.object(inventory, "_key_exists", return_value=True):
+            for state, expected in ((-1, False), (1, False), (2, False), (3, True), (4, True), (5, True)):
+                with self.subTest(state=state), mock.patch.object(inventory, "_msi_state", return_value=state):
+                    self.assertEqual(inventory.still_listed(msi_app), expected)
+
+    def test_icon_path_strips_index_inside_quotes(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "app.exe"
+            exe.write_bytes(b"MZ")
+            self.assertEqual(inventory._icon_path(f'"{exe},0"'), str(exe))
+            self.assertEqual(inventory._icon_path(f'"{exe},-101"'), str(exe))
+            self.assertEqual(inventory._icon_path(f'"{exe}",0'), str(exe))
+
+    def test_system_component_reg_sz_one_is_filtered(self):
+        class FakeKey:
+            def __init__(self, values):
+                self.values = values
+
+        def fake_query(key, name):
+            if name not in key.values:
+                raise OSError("missing")
+            return key.values[name], 1
+
+        with mock.patch.object(inventory.winreg, "QueryValueEx", side_effect=fake_query):
+            self.assertIsNone(inventory._read_entry(FakeKey({"DisplayName": "SysPart", "SystemComponent": "1"}),
+                                                    r"HKLM64\SysPart", "machine", "x64"))
+
+    def test_read_installed_apps_keeps_dual_scope_and_dual_arch(self):
+        views = [
+            (1, "HKLM64", 0, "machine", "x64"),
+            (1, "HKLM32", 0, "machine", "x86"),
+            (2, "HKCU", 0, "user", ""),
+        ]
+        entries = {
+            (1, 0): [("AppKey", make_app("DualApp", "1.0", scope="machine", arch="x64", reg_key=r"HKLM64\AppKey"))],
+            (1, 1): [("AppKey", make_app("DualApp", "1.0", scope="machine", arch="x86", reg_key=r"HKLM32\AppKey"))],
+            (2, 0): [("AppKey", make_app("DualApp", "1.0", scope="user", arch="x64", reg_key=r"HKCU\AppKey"))],
+        }
+        view_map = {1: (1, 0), 2: (1, 1), 3: (2, 0)}
+
+        class FakeRoot:
+            def __init__(self, idx):
+                self.idx = idx
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        opened = iter([1, 2, 3])
+
+        def open_key(hive, sub, *a):
+            if isinstance(hive, FakeRoot):
+                return FakeRoot((hive.idx, sub))
+            return FakeRoot(next(opened))
+
+        def enum_key(root, i):
+            items = entries[view_map[root.idx]]
+            if i >= len(items):
+                raise OSError("done")
+            return items[i][0]
+
+        def read_entry(key, reg_key, scope, arch):
+            root_idx, _ = key.idx
+            return entries[view_map[root_idx]][0][1]
+
+        with mock.patch.object(inventory, "_VIEWS", views), \
+                mock.patch.object(inventory.winreg, "OpenKey", side_effect=open_key), \
+                mock.patch.object(inventory.winreg, "EnumKey", side_effect=enum_key), \
+                mock.patch.object(inventory, "_read_entry", side_effect=read_entry):
+            found = inventory.read_installed_apps()
+        self.assertEqual(len(found), 3)
+        self.assertEqual({(a.scope, a.arch) for a in found}, {("machine", "x64"), ("machine", "x86"), ("user", "x64")})
+
+    def test_orphan_detection_and_scope_ident(self):
+        with tempfile.TemporaryDirectory() as td:
+            present = Path(td) / "real.exe"
+            present.write_bytes(b"MZ")
+            missing_dir = str(Path(td) / "gone_dir")
+            missing_exe = str(Path(td) / "gone_unins.exe")
+            missing_ico = str(Path(td) / "gone.ico")
+            self.assertTrue(inventory._is_orphan(False, None, missing_dir, f'"{missing_exe}" /S', "", f'"{missing_ico},0"'))
+            self.assertFalse(inventory._is_orphan(False, None, missing_dir, f'"{present}" /S', "", missing_ico))
+            self.assertFalse(inventory._is_orphan(False, None, "", "", "", ""))
+        with mock.patch.object(inventory, "_msi_state", return_value=inventory.INSTALLSTATE_UNKNOWN):
+            self.assertTrue(inventory._is_orphan(True, "{11111111-1111-1111-1111-111111111111}", "", "", "", ""))
+        with mock.patch.object(inventory, "_msi_state", return_value=5):
+            self.assertFalse(inventory._is_orphan(True, "{11111111-1111-1111-1111-111111111111}", "", "", "", ""))
+        a = make_app("Python 3.12 (64-bit)", scope="machine", arch="x64")
+        b = make_app("Python 3.12 (32-bit)", scope="machine", arch="x86")
+        c = make_app("Python 3.12 (64-bit)", scope="user", arch="x64")
+        self.assertEqual(make_ident(a.name), "python")
+        self.assertEqual(len({scope_ident(a), scope_ident(b), scope_ident(c)}), 3)
+
+
+class TestSourceHelperTest(unittest.TestCase):
+    def test_github_site_winget_and_empty_overrides_without_mutating_settings(self):
+        settings = FakeSettings(overrides={"existing": {"github": "a/b"}})
+        snapshot = copy.deepcopy(settings.overrides)
+        app = make_app("Demo", "1.0")
+
+        ok, tmpl, vals = test_source(app, {}, settings, FakeCache())
+        self.assertFalse(ok)
+        self.assertEqual(tmpl, "No source to test.")
+
+        rel = api_release("v2.0.0", ["Demo-Setup-x64.exe"])
+        with mock.patch.object(scanner.GitHub, "_request", return_value=(200, [rel], '"e"')):
+            ok, tmpl, vals = test_source(app, {"github": "https://github.com/o/demo"}, settings, FakeCache())
+        self.assertTrue(ok)
+        self.assertEqual((tmpl, vals["version"], vals["source"], vals["detail"]),
+                         ("Found {version} via {source} ({detail})", "2.0.0", "GitHub", "Demo-Setup-x64.exe"))
+
+        with mock.patch.object(site, "check", return_value=("3.0", "https://demo.example/3.0.exe")):
+            ok, tmpl, vals = test_source(app, {"site": {"url": "https://demo.example", "version_regex": r"(\d+)"}},
+                                         settings, FakeCache())
+        self.assertTrue(ok)
+        self.assertEqual((vals["version"], vals["source"]), ("3.0", "Official site"))
+
+        with mock.patch.object(winget, "available", return_value=True), \
+                mock.patch.object(winget, "show", return_value={"version": "4.0", "installer_type": "inno"}):
+            ok, tmpl, vals = test_source(app, {"winget": "Demo.App"}, settings, FakeCache())
+        self.assertTrue(ok)
+        self.assertEqual((vals["version"], vals["detail"]), ("4.0", "inno"))
+
+        with mock.patch.object(winget, "available", return_value=True), \
+                mock.patch.object(winget, "show", return_value=None):
+            ok, tmpl, vals = test_source(app, {"winget": "Missing.App"}, settings, FakeCache())
+        self.assertFalse(ok)
+        self.assertEqual(tmpl, "Package {id} was not found in winget.")
+
+        self.assertEqual(settings.overrides, snapshot, "test_source must never mutate settings")
 
 
 class TranslationTest(unittest.TestCase):

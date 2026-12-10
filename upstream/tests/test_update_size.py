@@ -295,7 +295,11 @@ class ScannerSizeTest(unittest.TestCase):
     def test_a_server_that_gives_no_size_is_not_asked_again_for_a_day(self):
         self.answers["https://vendor.example/Demo-2.0.exe"] = 0
         sc = self.scanner(meta={"Demo.App": winget_meta("2.0")})
+        old_ts = time.time() - 3 * 86400
+        sc.cache.store[("winget_meta", "Demo.App")]["ts"] = old_ts
         self.assertEqual(self.resolve(sc, available="2.0").update.size, 0)
+        self.assertEqual(sc.cache.entry("winget_meta", "Demo.App")["ts"], old_ts,
+                         "size caching must preserve the manifest timestamp so META_TTL still expires")
         self.assertEqual(self.resolve(sc, available="2.0").update.size, 0)
         self.assertEqual(len(self.asked), 1)
         cached = sc.cache.entry("winget_meta", "Demo.App")
@@ -326,7 +330,7 @@ class ScannerSizeTest(unittest.TestCase):
         sc = self.scanner()
         for n in range(10):
             sc.cache.put("winget_meta", f"P.{n}", winget_meta("2.0", f"https://vendor.example/{n}.exe"))
-            status = AppStatus(make_app(f"App{n}"), winget_id=f"P.{n}", winget_available="2.0")
+            status = AppStatus(make_app(f"App{n}", version="1.0"), winget_id=f"P.{n}", winget_available="2.0")
             sc.resolve(status, False)
         self.assertEqual(len(self.asked), scanner.SIZE_OFFLINE_AFTER)
 
@@ -382,7 +386,7 @@ class ScannerSizeTest(unittest.TestCase):
         statuses = []
         for n in range(24):
             sc.cache.put("winget_meta", f"P.{n}", winget_meta("2.0", f"https://vendor.example/{n}.exe"))
-            statuses.append(AppStatus(make_app(f"App{n}"), winget_id=f"P.{n}", winget_available="2.0"))
+            statuses.append(AppStatus(make_app(f"App{n}", version="1.0"), winget_id=f"P.{n}", winget_available="2.0"))
         started = time.monotonic()
         with mock.patch.object(winget, "remote_size", slow):
             with ThreadPoolExecutor(max_workers=6) as pool:

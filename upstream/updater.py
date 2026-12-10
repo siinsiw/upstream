@@ -39,6 +39,7 @@ Messages travel as (English template, values) pairs and are translated by the
 UI when shown, so switching language mid-install re-renders them correctly."""
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,7 +47,7 @@ from pathlib import Path
 from . import exitcodes, inplace, installer, net, running, trust, verify, winget
 from .context import UpdateContext
 from .exitcodes import Outcome
-from .i18n import SOURCE_LABELS, english
+from .i18n import N_, SOURCE_LABELS, english
 from .scanner import AppStatus, Update
 
 log = logging.getLogger("upstream.update")
@@ -54,7 +55,15 @@ log = logging.getLogger("upstream.update")
 BUSY_RETRIES = 6            # times the installer is run again while another installation holds Windows Installer
 BUSY_WAIT_SECONDS = 20
 _APPLIED = ("installed", "restart", "side_by_side")   # verdicts that show the new version is on the PC
-_NO_FALLBACK = ("busy", "disk_full")                  # no other source would fare better
+_NO_FALLBACK = ("busy", "disk_full", "trust_blocked", "hash_mismatch", "inplace_refused")
+
+
+class _StopFallbackError(installer.InstallError):
+    """An InstallError whose outcome must end the run immediately without trying fallback sources."""
+
+    def __init__(self, kind: str, template: str, **values):
+        super().__init__(template, **values)
+        self.kind = kind
 
 KIND_LABELS = {
     "msi": "MSI", "msix": "MSIX", "inno": "Inno Setup", "nullsoft": "NSIS", "burn": "WiX Burn",
@@ -82,13 +91,31 @@ def _timeout_minutes(ctx: UpdateContext) -> int:
         return installer.DEFAULT_TIMEOUT_MIN
 
 
+def _file_sha256(path: Path) -> str:
+    """Stream-hash `path` as lowercase SHA-256 hex, or '' when the file does not exist."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            while chunk := fh.read(256 * 1024):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
 def _discard(path: Path) -> None:
-    """Delete a downloaded installer. A file an antivirus scanner or the installer itself still holds stays
-    behind; that must never change how the install ended."""
+    """Delete a downloaded installer (and its elevated staging folder if empty). A file an antivirus
+    scanner or the installer itself still holds stays behind; that must never change how the install ended."""
     try:
         path.unlink(missing_ok=True)
     except OSError:
         log.warning("could not delete %s", path, exc_info=True)
+    parent = path.parent
+    if parent.name.startswith(net._ELEVATED_PREFIX):
+        try:
+            parent.rmdir()
+        except OSError:
+            pass
 
 
 class Updater:
@@ -118,6 +145,12 @@ class Updater:
                     done = self._direct(app, upd, progress, ctx)
             except installer.Cancelled as e:
                 return False, e.template, e.values, app.version
+            except _StopFallbackError as e:
+                done = Attempt(Outcome(e.kind, e.template, e.values))
+            except net.DiskFullError as e:
+                done = Attempt(Outcome("disk_full", e.template, e.values))
+            except net.HashMismatchError as e:
+                done = Attempt(Outcome("hash_mismatch", e.template, e.values))
             except installer.InstallError as e:
                 done = Attempt(Outcome("failed", e.template, e.values))
             except Exception as e:
@@ -158,10 +191,23 @@ class Updater:
     def _direct(self, app, upd: Update, progress, ctx: UpdateContext) -> Attempt:
         progress("Downloading", 0)
 
-        def on_bytes(done, total):
-            progress("Downloading", int(done * 100 / total) if total else -1)
+        def on_bytes(done, total, *, speed_bps: float = 0.0):
+            pct = int(done * 100 / total) if total else -1
+            extra = {"done_bytes": done, "total_bytes": total, "speed_bps": speed_bps}
+            if total and speed_bps > 0:
+                progress("Downloading · {done} / {total} · {speed}", pct,
+                         done=net.format_bytes(done), total=net.format_bytes(total),
+                         speed=net.format_speed(speed_bps), **extra)
+            elif total:
+                progress("Downloading · {done} / {total}", pct,
+                         done=net.format_bytes(done), total=net.format_bytes(total), **extra)
+            else:
+                progress("Downloading", pct, **extra)
 
-        path = net.download(upd.download_url, upd.file_name, on_bytes, upd.sha256, cancel=ctx.cancel)
+        path = net.download(
+            upd.download_url, upd.file_name, on_bytes, upd.sha256,
+            cancel=ctx.cancel, expected_size=getattr(upd, "size", 0) or 0,
+        )
         log.info("%s: downloaded %s (sha256 %s)", app.name, path.name,
                  "verified" if upd.sha256 else "not published")
         stopped = False
@@ -175,16 +221,20 @@ class Updater:
                 _discard(path)
 
     def _install_file(self, app, upd: Update, path: Path, progress, ctx: UpdateContext) -> Attempt:
+        initial_sha = _file_sha256(path)
         progress("Checking signature", -1)
         sig_status, signer = installer.signature(path)
         log.info("%s: Authenticode %s %s", app.name, sig_status, signer)
         if sig_status == "HashMismatch":
-            raise installer.InstallError("The file's digital signature is broken (tampered); nothing was installed.")
+            raise _StopFallbackError(
+                "hash_mismatch",
+                "The file's digital signature is broken (tampered); nothing was installed.",
+            )
 
         # An unattended install of a file nothing vouches for (no published SHA-256) needs the publisher's signature.
         decision = trust.evaluate(ctx.settings, app, sig_status, signer, require_baseline=ctx.auto and not upd.sha256)
         if decision.action == "block":
-            raise installer.InstallError(decision.template, **decision.values)
+            raise _StopFallbackError("trust_blocked", decision.template, **decision.values)
         approved = decision.action == "ask"
         if approved and not ctx.ask(decision.template, detail=decision.detail, danger=True,
                                     yes="Install anyway", no="Don't install", **decision.values):
@@ -201,21 +251,32 @@ class Updater:
         for template, values in plan.warnings:
             log.warning("%s: %s", app.name, english(template, values))
         if plan.refuse:
-            raise installer.InstallError(plan.refuse[0], **plan.refuse[1])
+            raise _StopFallbackError("inplace_refused", plan.refuse[0], **plan.refuse[1])
 
         ctx.cancel.check()              # a cancelled job must not close the user's app
         running.close_for_update(ctx, app, progress)
 
         before = verify.Snapshot()
+        timeout_min = _timeout_minutes(ctx)
 
         def attempt() -> Outcome:
             nonlocal before
+            # Re-verify file integrity right before execution to defeat TOCTOU swaps between download/checks and run.
+            if initial_sha:
+                expected_sha = initial_sha
+                current_sha = _file_sha256(path)
+                if not current_sha or current_sha != expected_sha:
+                    log.error("%s: installer file %s changed between verification and execution", app.name, path)
+                    raise _StopFallbackError(
+                        "hash_mismatch",
+                        N_("The installer file changed after verification; nothing was installed."),
+                    )
             progress("Installing" if kind != "exe" else "Setup window opened", -1)
             # Taken for every run, right before the installer starts, not before the download, the questions or a
             # busy wait: a run that ended busy installed nothing, and a restart flag that Windows Update (say)
             # set during those minutes must not look like ours.
             before = verify.snapshot(app)
-            code = installer.install(path, kind, app.scope, plan, ctx.cancel)
+            code = installer.install(path, kind, app.scope, plan, ctx.cancel, timeout_min=timeout_min)
             result = exitcodes.classify(code, kind)
             log.info("%s: installer exit code %s -> %s", app.name, code, result.kind)
             return result

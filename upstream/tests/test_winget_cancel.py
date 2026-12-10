@@ -269,6 +269,29 @@ class FakeWingetTest(unittest.TestCase):
                         on_install=lambda: events.append("install"))
         self.assertEqual(events, ["install"])
 
+    def test_non_latin_percent_download_line_does_not_trigger_install(self):
+        events = []
+        # Cyrillic, CJK and Persian-script download progress lines containing '%' must not trigger begin_install().
+        script = (
+            "import sys\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            'print("\\u0417\\u0430\\u0433\\u0440\\u0443\\u0437\\u043a\\u0430 40%", flush=True)\n'
+            'print("\\u6b63\\u5728\\u4e0b\\u8f7d 50%", flush=True)\n'
+            'print("\\u062f\\u0627\\u0646\\u0644\\u0648\\u062f 60%", flush=True)\n'
+        )
+        self.run_update(script, on_install=lambda: events.append("install"))
+        self.assertEqual(events, [])
+
+    def test_unterminated_trailing_output_is_flushed_on_eof(self):
+        code, last = self.run_update('import sys; sys.stdout.write("Successfully installed"); sys.stdout.flush()\n')
+        self.assertEqual((code, last), (0, "Successfully installed"))
+        self.assertIn("Successfully installed", self.lines)
+
+    def test_malformed_size_line_does_not_raise_value_error(self):
+        code, _ = self.run_update('print("  . MB / 1.2.3 MB", flush=True)\nprint("Done OK", flush=True)\n')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.progress, [])
+
     # -- compatibility
     def test_the_old_call_shape_still_works(self):
         self.script = BANNER + BAR.format(done="1.00", total="4.00") + "import sys; sys.exit(0)\n"

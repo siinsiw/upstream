@@ -2,6 +2,7 @@
 installer asset in it that fits the installed app."""
 from __future__ import annotations
 
+import email.utils
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from functools import cmp_to_key
 
 from . import net
@@ -24,10 +26,11 @@ API = "https://api.github.com"
 USER_AGENT = "Upstream-Updater/1.0"
 CREATE_NO_WINDOW = 0x08000000
 CACHE_FRESH_SECONDS = 15 * 60
+NOTES_LIMIT = 20_000
 
-# github.com or www.github.com only (not api., gist. or raw.), then owner, repo and the rest of the path.
+# github.com or www.github.com only (not api., gist., raw., or another host's path), then owner, repo and rest.
 _GITHUB_URL = re.compile(
-    r"(?<![\w.-])(?:www\.)?github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)([^\s?#\"'<>]*)",
+    r"(?:https?://|(?:^|(?<=[\s(\"'<])))(?:www\.)?github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)([^\s?#\"'<>]*)",
     re.I)
 _NOT_REPO_OWNERS = {
     "sponsors", "orgs", "settings", "marketplace", "features", "topics", "apps", "login",
@@ -78,7 +81,8 @@ _VERIFY_AT_MOST = 3
 def _repo_refs(url: str):
     """(owner/repo, rest of the path) for each repository a URL points into."""
     for m in _GITHUB_URL.finditer(url or ""):
-        owner, repo = m.group(1), re.sub(r"\.git$", "", m.group(2), flags=re.I)
+        owner = m.group(1)
+        repo = re.sub(r"\.git$", "", m.group(2).rstrip("."), flags=re.I).rstrip(".")
         if owner.lower() in _NOT_REPO_OWNERS or not repo or repo.startswith("."):
             continue
         if (owner.lower(), repo.lower()) == ("microsoft", "winget-pkgs"):
@@ -239,6 +243,7 @@ class Release:
     draft: bool
     notes: str
     assets: list[Asset]
+    published_at: float = 0.0
 
     @property
     def version(self) -> str:
@@ -256,9 +261,16 @@ class CheckResult:
     incomparable: str | None = None   # newest release when none of them could be compared with the installed version
 
 
+_SHAPE_TOKEN = re.compile(
+    r"((?<![a-z0-9])(?:x86[_-]64|aarch64|arm64|amd64|win64|win32|x64|x86|ia32|i[36]86|64[-_ ]?bit|32[-_ ]?bit)(?![a-z0-9]))"
+    r"|\d+(?:[._-](?!(?:64|32)[-_ ]?bit(?![a-z0-9]))\d+)*",
+    re.I,
+)
+
+
 def _shape(name: str) -> str:
-    """File name with versions blanked, to recognise the 'same' asset across releases."""
-    return re.sub(r"\d+(?:[._-]\d+)*", "#", name.lower())
+    """File name with versions blanked (architecture tokens kept), to recognise the 'same' asset across releases."""
+    return _SHAPE_TOKEN.sub(lambda m: m.group(1) or "#", name.lower())
 
 
 def _arch_of(name: str) -> str | None:
@@ -266,7 +278,7 @@ def _arch_of(name: str) -> str | None:
         return "arm64"
     if re.search(r"x64|x86[_-]64|amd64|win64|64[-_ ]?bit", name):
         return "x64"
-    if re.search(r"x86|ia32|i[36]86|32[-_ ]?bit", name):
+    if re.search(r"x86|win32|ia32|i[36]86|32[-_ ]?bit", name):
         return "x86"
     return None
 
@@ -358,6 +370,43 @@ def pick_asset(assets: list[Asset], app: InstalledApp, arch: str, hint_name: str
     return best
 
 
+def _sha256_digest(digest) -> str | None:
+    if isinstance(digest, str) and digest.lower().startswith("sha256:"):
+        value = digest[7:].strip()
+        return value or None
+    return None
+
+
+def _parse_timestamp(value) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return 0.0
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _retry_until(headers) -> float:
+    retry_after = headers.get("Retry-After") if headers else None
+    if retry_after:
+        try:
+            return time.time() + max(1.0, float(retry_after))
+        except ValueError:
+            try:
+                return max(time.time() + 1.0, email.utils.parsedate_to_datetime(retry_after).timestamp())
+            except (TypeError, ValueError, OverflowError):
+                return time.time() + 600
+    reset = headers.get("X-RateLimit-Reset") if headers else None
+    if reset:
+        try:
+            return float(reset)
+        except ValueError:
+            pass
+    return time.time() + 600
+
+
 class GitHub:
     def __init__(self, cache, token: str | None, include_prereleases: bool = False):
         self.cache = cache
@@ -383,19 +432,24 @@ class GitHub:
                 self.remaining = resp.headers.get("X-RateLimit-Remaining", self.remaining)
                 return 200, json.load(resp), resp.headers.get("ETag")
         except urllib.error.HTTPError as e:
-            self.remaining = e.headers.get("X-RateLimit-Remaining", self.remaining)
-            if e.code == 304:
-                return 304, None, etag
-            if e.code in (403, 429) and (e.headers.get("X-RateLimit-Remaining") == "0" or e.code == 429):
-                reset = e.headers.get("X-RateLimit-Reset")
-                self.limited_until = float(reset) if reset else time.time() + 600
-                raise RateLimited(self.limited_until) from None
-            if e.code == 404:
-                return 404, None, None
-            raise
+            try:
+                headers = e.headers or {}
+                self.remaining = headers.get("X-RateLimit-Remaining", self.remaining)
+                if e.code == 304:
+                    return 304, None, etag
+                if e.code in (403, 429) and (e.code == 429 or headers.get("X-RateLimit-Remaining") == "0"
+                                             or headers.get("Retry-After")):
+                    self.limited_until = _retry_until(headers)
+                    raise RateLimited(self.limited_until) from None
+                if e.code == 404:
+                    return 404, None, None
+                raise
+            finally:
+                e.close()
 
     def releases(self, repo: str, force: bool = False) -> list[Release]:
-        cached = self.cache.entry("github", repo)
+        key = repo.lower()
+        cached = self.cache.entry("github", key)
         if cached and not force and time.time() - cached.get("ts", 0) < CACHE_FRESH_SECONDS:
             raw = cached.get("releases", [])
         else:
@@ -412,15 +466,16 @@ class GitHub:
                     "url": r.get("html_url") or f"https://github.com/{repo}/releases",
                     "prerelease": bool(r.get("prerelease")),
                     "draft": bool(r.get("draft")),
-                    "notes": (r.get("body") or "")[:1500],
+                    "notes": (r.get("body") or "")[:NOTES_LIMIT],
+                    "published_at": _parse_timestamp(r.get("published_at")),
                     "assets": [{
                         "name": a.get("name") or "",
                         "url": a.get("browser_download_url") or "",
                         "size": a.get("size") or 0,
-                        "sha256": (a.get("digest") or "").removeprefix("sha256:") or None,
+                        "sha256": _sha256_digest(a.get("digest")),
                     } for a in r.get("assets", [])],
                 } for r in data]
-            self.cache.put("github", repo, {"etag": etag, "releases": raw})
+            self.cache.put("github", key, {"etag": etag, "releases": raw})
         return [Release(**{**r, "assets": [Asset(**a) for a in r["assets"]]}) for r in raw]
 
     def discover(self, app: InstalledApp, urls, winget_id: str | None = None, arch: str | None = None) -> str | None:
